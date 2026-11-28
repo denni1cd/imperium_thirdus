@@ -1,10 +1,10 @@
 # Operations
 
-The `imperium-thirdus` CLI is the supported interface. Resolve it from the installed user `PATH` in PowerShell with `$thirdus = (Get-Command imperium-thirdus -ErrorAction Stop).Source`, then run `& $thirdus <command>`. The conventional skill in `skills/imperium-thirdus/SKILL.md` uses the same discovery path and contains the user-facing decision rules.
+The `imperium-thirdus` CLI is the supported interface. Resolve it from the installed user `PATH` in PowerShell with `$thirdus = (Get-Command imperium-thirdus -ErrorAction Stop).Source`. When running from a sandboxed host, derive `$thirdusDataDir = Join-Path ([Environment]::GetFolderPath('UserProfile')) 'AppData\Local\ImperiumThirdus'` and pass `--data-dir $thirdusDataDir` before each subcommand. The conventional skill in `skills/imperium-thirdus/SKILL.md` uses the same discovery path and data-path rules.
 
 ## Status and discovery
 
-Run `status` to check existing subscription authentication and read persisted objectives and active executions. Status does not run recovery or replay eligible dispatches. Stop if authentication is unavailable or a rate limit is reported. The controller refuses API-key fallback.
+Run `status` to read persisted objectives and active executions through a read-only SQLite connection. Status does not initialize the database, open a Codex SDK session, query authentication, run recovery, or replay eligible dispatches. Execution commands verify ChatGPT subscription authentication and live rate limits before work begins, and refuse API-key fallback.
 
 Call `list-capabilities <workspace>` to discover skills visible to Codex in the workspace. Use only an exact discovered ID when the Emperor selected or justified a capability.
 
@@ -13,7 +13,11 @@ Call `list-capabilities <workspace>` to discover skills visible to Codex in the 
 Commission only when persistent execution is requested:
 
 ```powershell
-& .\.venv\Scripts\imperium-thirdus.exe commission `
+$userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+if ($userPath) { $env:Path = "$userPath;$env:Path" }
+$thirdus = (Get-Command imperium-thirdus -ErrorAction Stop).Source
+$thirdusDataDir = Join-Path ([Environment]::GetFolderPath('UserProfile')) 'AppData\Local\ImperiumThirdus'
+& $thirdus --data-dir $thirdusDataDir commission `
   --original-request "<original request>" `
   --requirement "<acceptance check>" `
   --workspace "<existing directory>"

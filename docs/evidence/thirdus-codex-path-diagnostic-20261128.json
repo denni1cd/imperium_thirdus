@@ -1,0 +1,16 @@
+{
+  "observed_at": "2026-11-28",
+  "kind": "thirdus-cli-executable-path-diagnostic",
+  "execution_surface": "local Codex SDK, not ChatGPT Work",
+  "sandbox": "workspace-write",
+  "approval_mode": "auto_review",
+  "mxc_preference": null,
+  "thread_id": "01a2234d-ece8-7d40-a766-35a38244a015",
+  "turn_id": "01a2234d-ed70-7941-8fa0-7b7e099263fe",
+  "objectives_created": 0,
+  "event_count": 261,
+  "command_output": "{\"codex\":[{\"source_path\":\"C:\\\\Users\\\\Zero\\\\AppData\\\\Roaming\\\\npm\\\\codex.ps1\",\"command_type\":\"ExternalScript\"},{\"source_path\":\"C:\\\\Users\\\\Zero\\\\AppData\\\\Roaming\\\\npm\\\\codex.cmd\",\"command_type\":\"Application\"},{\"source_path\":\"C:\\\\Users\\\\Zero\\\\AppData\\\\Roaming\\\\npm\\\\codex\",\"command_type\":\"Application\"},{\"source_path\":\"C:\\\\Program Files\\\\WindowsApps\\\\OpenAI.Codex_26.1120.6357.0_x64__2p2nqsd0c76g0\\\\app\\\\resources\\\\codex.exe\",\"command_type\":\"Application\"}],\"imperium_thirdus\":{\"source_path\":\"C:\\\\Users\\\\Zero\\\\python_projects\\\\ai\\\\imperium_thirdus\\\\.venv\\\\Scripts\\\\imperium-thirdus.exe\",\"command_type\":\"Application\"},\"python_which_codex\":\"C:\\\\Users\\\\Zero\\\\AppData\\\\Roaming\\\\npm\\\\codex.CMD\"}\r\n",
+  "final_responses": [
+    "{\"codex\":[{\"source_path\":\"C:\\\\Users\\\\Zero\\\\AppData\\\\Roaming\\\\npm\\\\codex.ps1\",\"command_type\":\"ExternalScript\"},{\"source_path\":\"C:\\\\Users\\\\Zero\\\\AppData\\\\Roaming\\\\npm\\\\codex.cmd\",\"command_type\":\"Application\"},{\"source_path\":\"C:\\\\Users\\\\Zero\\\\AppData\\\\Roaming\\\\npm\\\\codex\",\"command_type\":\"Application\"},{\"source_path\":\"C:\\\\Program Files\\\\WindowsApps\\\\OpenAI.Codex_26.1120.6357.0_x64__2p2nqsd0c76g0\\\\app\\\\resources\\\\codex.exe\",\"command_type\":\"Application\"}],\"imperium_thirdus\":{\"source_path\":\"C:\\\\Users\\\\Zero\\\\python_projects\\\\ai\\\\imperium_thirdus\\\\.venv\\\\Scripts\\\\imperium-thirdus.exe\",\"command_type\":\"Application\"},\"python_which_codex\":\"C:\\\\Users\\\\Zero\\\\AppData\\\\Roaming\\\\npm\\\\codex.CMD\"}"
+  ]
+}

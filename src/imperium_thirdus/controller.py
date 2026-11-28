@@ -737,7 +737,7 @@ class ThirdusController:
         self._spawn(
             target_execution.id,
             self._execute(target_execution.id, assignment, capability,
-                          dispatch_key=f"event-{source_event.id}:{capability.id}:{trigger}"),
+                          dispatch_key=f"event-{source_event.id}:{capability.id}:{assignment_type}"),
         )
 
     def _managed_evidence_dir(self, workspace: Path, objective_id: str, execution_id: str) -> Path:

@@ -34,7 +34,7 @@ The evidence envelope is bounded by what the SDK and App Server expose. Thirdus 
 
 Each objective may have multiple executions. An execution stores its native thread and turn identifiers. A CLI process shutdown detaches local stream observation without sending a Codex interrupt. On a normal controller startup, Thirdus reconciles saved thread and turn state before deciding whether execution is active, completed, failed, interrupted, or recoverable; it does not resubmit an uncertain original prompt.
 
-The `status` command is deliberately read-only apart from native authentication: it does not reconcile executions or replay pending dispatches. This prevents a status check from triggering an eligible Inquisition execution.
+The `status` command is deliberately local and read-only: it opens an existing SQLite database in `mode=ro` without schema initialization, starting a Codex SDK, querying authentication, reconciling executions, or replaying pending dispatches. The skill passes the standard per-user local application data path explicitly so host sandbox `LOCALAPPDATA` redirection cannot select an empty per-run database. This avoids nested SDK startup and prevents a status check from triggering an eligible Inquisition execution. Execution commands independently verify ChatGPT subscription authentication and live rate limits before work begins.
 
 `completed` is a runtime-turn status, not an acceptance judgment. Objective status follows execution lifecycle. The model result and any independent review are separate evidence and must be considered when evaluating requirements.
 

@@ -1,0 +1,39 @@
+{
+  "observed_at": "2026-11-28",
+  "kind": "nested-runtime-network-boundary-diagnostic",
+  "auth": {
+    "auth_mode": "chatgpt",
+    "plan_type": "plus",
+    "requires_openai_auth": true,
+    "rate_limit_reached_type": null,
+    "primary": {
+      "used_percent": 77,
+      "window_minutes": 300
+    },
+    "secondary": {
+      "used_percent": 26,
+      "window_minutes": 10080
+    },
+    "credits_available": false,
+    "credits_unlimited": false,
+    "sdk_version": "0.172.0"
+  },
+  "sandbox": "workspace-write",
+  "approval_mode": "auto_review",
+  "thread_id": "01a22342-bef9-79b2-bab7-b3c24c1d5639",
+  "turn_id": "01a22342-bff5-7020-a684-33fa5944aef2",
+  "turn_status": "completed",
+  "final_response": "{\"login\":{\"exit_code\":0,\"output\":\"WARNING: failed to clean up stale arg0 temp dirs: Access is denied. (os error 5)\\nWARNING: proceeding, even though we could not create PATH aliases: Access is denied. (os error 5) at path \\\"C:\\\\\\\\Users\\\\\\\\Zero\\\\\\\\.codex\\\\\\\\tmp\\\\\\\\arg0-windows\\\\\\\\codex-arg09G53rG\\\"\\nLogged in using ChatGPT\"},\"dns\":{\"result_count\":0,\"error\":\"No such host is known.\"},\"tcp\":{\"connected\":false,\"timeout\":false,\"error\":\"No such host is known.\"}}",
+  "objectives_created": 0,
+  "command_executions": [
+    {
+      "id": "exec-0c903c2b-fed7-494b-9e8f-7f4ece98941d",
+      "processId": "39736",
+      "cwd": "C:\\Users\\Zero\\python_projects\\ai\\imperium_thirdus",
+      "durationMs": 467,
+      "exitCode": 0,
+      "status": "completed",
+      "aggregatedOutput": "{\"login\":{\"exit_code\":0,\"output\":\"WARNING: failed to clean up stale arg0 temp dirs: Access is denied. (os error 5)\\nWARNING: proceeding, even though we could not create PATH aliases: Access is denied. (os error 5) at path \\\"C:\\\\\\\\Users\\\\\\\\Zero\\\\\\\\.codex\\\\\\\\tmp\\\\\\\\arg0-windows\\\\\\\\codex-arg09G53rG\\\"\\nLogged in using ChatGPT\"},\"dns\":{\"result_count\":0,\"error\":\"Exception calling \\\"GetHostAddresses\\\" with \\\"1\\\" argument(s): \\\"No such host is known.\\\"\"},\"tcp\":{\"connected\":false,\"timeout\":false,\"error\":\"Exception calling \\\"EndConnect\\\" with \\\"1\\\" argument(s): \\\"No such host is known.\\\"\"}}\r\n"
+    }
+  ]
+}

@@ -36,14 +36,15 @@ The controller requires `openai-codex==0.172.0`. It has no MCP dependency or plu
 
 ```powershell
 $thirdus = (Get-Command imperium-thirdus -ErrorAction Stop).Source
-& $thirdus status
+$thirdusDataDir = Join-Path ([Environment]::GetFolderPath('UserProfile')) 'AppData\Local\ImperiumThirdus'
+& $thirdus --data-dir $thirdusDataDir status
 ```
 
-Status verifies subscription authentication and reads the saved objective and execution records. It intentionally skips recovery and pending dispatch replay, so status checks cannot launch an investigation. Use `imperium-thirdus --help` and `imperium-thirdus <command> --help` to see the full CLI.
+Status reads saved objective and execution records through a read-only SQLite connection, without opening a Codex SDK session or querying remote authentication. It intentionally skips recovery and pending dispatch replay, so status checks cannot launch an investigation. Pass the same `--data-dir $thirdusDataDir` prefix to all CLI commands so sandboxed hosts use the normal per-user database path rather than a redirected `LOCALAPPDATA`. Execution commands verify ChatGPT subscription authentication and live rate limits before doing work. Use `imperium-thirdus --help` and `imperium-thirdus <command> --help` to see the full CLI.
 
 ## Objective workflow
 
-1. Read `status` to confirm the existing subscription runtime is available.
+1. Read `status` to inspect persisted controller state. Execution commands check the subscription runtime before doing work.
 2. Use `list-capabilities <workspace>` to discover native skills when a capability is requested or needed.
 3. Run `commission` only when persistent execution is requested. Preserve the original request and stated requirements; save the returned objective and execution IDs.
 4. Inspect work using `list-objectives`, `get-objective`, and `get-evidence`. Use the targeted message, decision, interrupt, and resume commands only when requested.

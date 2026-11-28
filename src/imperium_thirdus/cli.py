@@ -29,8 +29,8 @@ def _load_event_rules() -> list[dict[str, Any]]:
     return data["rules"]
 
 
-def _controller(data_dir: Path) -> ThirdusController:
-    store = StateStore(data_dir / "state.sqlite3")
+def _controller(data_dir: Path, *, read_only: bool = False) -> ThirdusController:
+    store = StateStore(data_dir / "state.sqlite3", read_only=read_only)
     runtime = CodexRuntime()
     return ThirdusController(
         store, runtime, CapabilityRegistry(runtime), event_rules=_load_event_rules()
@@ -45,7 +45,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--data-dir", type=Path, default=default_data_dir())
     commands = parser.add_subparsers(dest="command", required=True)
 
-    commands.add_parser("status", help="Authenticate and report persisted controller status.")
+    commands.add_parser("status", help="Read persisted controller status without starting Codex.")
 
     capabilities = commands.add_parser("list-capabilities", help="Discover native skills in a workspace.")
     capabilities.add_argument("workspace", type=Path)
@@ -104,26 +104,31 @@ def _print_json(value: Any) -> None:
 
 
 async def _status(controller: ThirdusController) -> dict[str, Any]:
-    # Status must not run startup recovery or replay pending dispatches: either can
-    # write history or start an eligible Inquisition execution.
-    auth = await controller.runtime.start()
+    # Status must not start an SDK, run recovery, or replay dispatches: Work may
+    # invoke this read-only command from a sandbox without network access.
+    # Execution commands still require CodexRuntime's subscription auth snapshot.
+    auth = {
+        "auth_mode": "not_checked",
+        "requires_openai_auth": None,
+        "authentication_check": "skipped by read-only status",
+        "execution_authentication": "ChatGPT subscription and live rate limits are checked before execution",
+    }
     controller.auth = auth
-    try:
-        return {
-            "auth": auth,
-            "database": str(controller.store.database),
-            "objectives": await controller.list_objectives(),
-            "active_executions": [
-                {"id": item.id, "objective_id": item.objective_id, "status": item.status.value}
-                for item in controller.store.active_executions()
-            ],
-        }
-    finally:
-        await controller.runtime.close()
+    return {
+        "auth": auth,
+        "database": str(controller.store.database),
+        "objectives": await controller.list_objectives(),
+        "active_executions": [
+            {"id": item.id, "objective_id": item.objective_id, "status": item.status.value}
+            for item in controller.store.active_executions()
+        ],
+    }
 
 
 async def _run(args: argparse.Namespace) -> None:
-    controller = _controller(args.data_dir.expanduser().resolve())
+    controller = _controller(
+        args.data_dir.expanduser().resolve(), read_only=args.command == "status"
+    )
     if args.command == "status":
         _print_json(await _status(controller))
         return

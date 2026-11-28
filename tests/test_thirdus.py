@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import redirect_stdout
 import hashlib
+from io import StringIO
+import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -23,7 +27,7 @@ from imperium_thirdus.codex_runtime import (
 from imperium_thirdus.controller import ThirdusController
 from imperium_thirdus.domain import Capability, ExecutionStatus, ObjectiveStatus
 from imperium_thirdus.event_dispatch import EventDispatcher
-from imperium_thirdus.cli import build_parser
+from imperium_thirdus.cli import _load_event_rules, _status, build_parser
 from imperium_thirdus.store import StateStore
 
 
@@ -109,6 +113,22 @@ class ThirdusStoreTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.temp.cleanup()
+
+    def test_read_only_store_reads_existing_state_without_initialization_or_writes(self) -> None:
+        objective = self.store.create_objective("request", ["criterion"], str(self.root))
+        read_only = StateStore(self.store.database, read_only=True)
+
+        self.assertTrue(read_only.read_only)
+        self.assertEqual(read_only.get_objective(objective.id).original_request, "request")
+        with self.assertRaisesRegex(sqlite3.OperationalError, "readonly"):
+            read_only.create_objective("forbidden", [], str(self.root))
+
+    def test_read_only_store_does_not_create_a_missing_database(self) -> None:
+        missing = self.root / "absent" / "state.sqlite3"
+        with self.assertRaisesRegex(FileNotFoundError, "does not exist"):
+            StateStore(missing, read_only=True)
+        self.assertFalse(missing.exists())
+        self.assertFalse(missing.parent.exists())
 
     def test_event_deduplication_and_payload_integrity(self) -> None:
         objective = self.store.create_objective("request", ["criterion"], str(self.root))
@@ -478,6 +498,13 @@ class CodexRuntimeConfigTests(unittest.TestCase):
     def test_non_windows_sdk_keeps_default_sandbox_selection(self) -> None:
         config = _codex_config_for_platform("posix")
         self.assertEqual(config.config_overrides, ())
+
+    def test_runtime_still_refuses_api_key_fallback(self) -> None:
+        from unittest.mock import patch
+
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test", "CODEX_API_KEY": ""}):
+            with self.assertRaisesRegex(RuntimeError, "Refusing execution"):
+                asyncio.run(CodexRuntime().start())
 
 
 class IsolationAndDispatchTests(unittest.IsolatedAsyncioTestCase):
@@ -1070,6 +1097,99 @@ class IsolationAndDispatchTests(unittest.IsolatedAsyncioTestCase):
         skipped = await dispatcher.dispatch(review_event, "execution.completed", review_execution.id)
         self.assertEqual(skipped[0]["status"], "skipped")
 
+    async def test_production_controller_dispatches_and_runs_investigation(self) -> None:
+        objective = self.store.create_objective(
+            "completed source objective", ["inspect its persisted evidence"], str(self.workspace),
+            investigate_on_completion=True,
+        )
+        authorization = self.store.authorize_investigation(objective.id)
+        source = self.store.create_execution(objective.id, str(self.workspace), None)
+        self.store.set_execution_runtime(source.id, "source-thread", "source-turn")
+        self.store.set_execution_status(source.id, ExecutionStatus.COMPLETED)
+        source_event = self.store.append_event({
+            "execution_id": source.id,
+            "event_key": "terminal:production-dispatch",
+            "thread_id": "source-thread",
+            "turn_id": "source-turn",
+            "method": "execution.terminal",
+            "source": "controller_receipt",
+            "payload": {"status": "completed"},
+        })
+        capability = Capability(
+            "adeptus-inquisition", str(self.root / "skills" / "adeptus-inquisition" / "SKILL.md"),
+            "Investigate an assigned execution.",
+        )
+
+        class CompletedInvestigationRuntime(FakeRuntime):
+            def __init__(self) -> None:
+                super().__init__()
+                self.assignment: str | None = None
+                self.selected_capability: Capability | None = None
+
+            async def create_thread(self, _cwd: Path) -> RuntimeThread:
+                return RuntimeThread("investigation-thread", None)
+
+            async def begin_turn(
+                self, thread: RuntimeThread, prompt: str, selected: Capability | None = None
+            ) -> RuntimeTurn:
+                self.assignment = prompt
+                self.selected_capability = selected
+                return RuntimeTurn(thread.id, "investigation-turn", None)
+
+            async def stream(self, turn: RuntimeTurn):
+                yield {
+                    "thread_id": turn.thread_id,
+                    "turn_id": turn.turn_id,
+                    "sequence": 1,
+                    "method": "item/completed",
+                    "source": "sdk_stream",
+                    "payload": {"item": {"type": "agentMessage", "text": "Inspected the persisted bundle."}},
+                }
+                yield {
+                    "thread_id": turn.thread_id,
+                    "turn_id": turn.turn_id,
+                    "sequence": 2,
+                    "method": "turn/completed",
+                    "source": "sdk_stream",
+                    "payload": {"turn": {"status": "completed"}},
+                }
+
+        runtime = CompletedInvestigationRuntime()
+        controller = ThirdusController(
+            self.store, runtime, FakeRegistry(capability), event_rules=_load_event_rules()
+        )
+        try:
+            outcomes = await controller.dispatcher.dispatch(
+                source_event, "execution.completed", source.id
+            )
+            self.assertEqual(outcomes[0]["status"], "running", outcomes)
+            await controller.wait_for_local_tasks()
+
+            dispatch = self.store.list_dispatches(objective.id)[0]
+            target = self.store.get_execution(dispatch["target_execution_id"])
+            prepared = next(
+                event for event in self.store.list_events(target.id)
+                if event.method == "investigation.input_prepared"
+            )
+            payload = prepared.payload
+            bundle_path = Path(payload["evidence_bundle_path"])
+
+            self.assertEqual(runtime.selected_capability, capability)
+            self.assertIn("Assignment: review", runtime.assignment or "")
+            self.assertIn(authorization["authorization_id"], runtime.assignment or "")
+            self.assertIn(str(source_event.id), runtime.assignment or "")
+            self.assertTrue(bundle_path.is_file())
+            self.assertEqual(payload["assignment_type"], "review")
+            self.assertEqual(payload["authorization_id"], authorization["authorization_id"])
+            self.assertEqual(dispatch["trigger"], "review")
+            self.assertEqual(dispatch["status"], "completed")
+            self.assertEqual(target.status, ExecutionStatus.COMPLETED)
+            self.assertEqual(target.thread_id, "investigation-thread")
+            self.assertEqual(target.turn_id, "investigation-turn")
+            self.assertEqual(target.result, "Inspected the persisted bundle.")
+        finally:
+            await controller.stop()
+
     async def test_blocked_dispatch_retries_after_capability_resolution_recovers(self) -> None:
         objective = self.store.create_objective(
             "original objective", ["criterion"], str(self.workspace),
@@ -1332,6 +1452,27 @@ class CliPackageTests(unittest.TestCase):
             "resume-execution", "get-evidence", "replay-dispatches", "purge-obsolete",
         })
 
+    def test_status_controller_uses_read_only_state_store(self) -> None:
+        import imperium_thirdus.cli as cli
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "state.sqlite3"
+            StateStore(database)
+            args = cli.build_parser().parse_args(["--data-dir", directory, "status"])
+            original_controller = cli._controller
+            options: dict[str, bool] = {}
+
+            def build_controller(data_dir: Path, *, read_only: bool = False) -> ThirdusController:
+                options["read_only"] = read_only
+                return original_controller(data_dir, read_only=read_only)
+
+            output = StringIO()
+            with patch.object(cli, "_controller", side_effect=build_controller), redirect_stdout(output):
+                asyncio.run(cli._run(args))
+            self.assertTrue(options["read_only"])
+            self.assertEqual(json.loads(output.getvalue())["auth"]["auth_mode"], "not_checked")
+
     def test_install_documentation_and_skill_use_the_same_path_discovery(self) -> None:
         root = Path(__file__).resolve().parents[1]
         readme = (root / "README.md").read_text(encoding="utf-8")
@@ -1340,6 +1481,8 @@ class CliPackageTests(unittest.TestCase):
         self.assertIn("SetEnvironmentVariable('Path'", readme)
         self.assertIn("Get-Command imperium-thirdus", readme)
         self.assertIn("Get-Command imperium-thirdus", skill)
+        self.assertIn("GetFolderPath('UserProfile')", skill)
+        self.assertIn("--data-dir $thirdusDataDir", skill)
         self.assertIn("same discovery path", operations)
 
     def test_conventional_skill_is_present_without_plugin_or_mcp_files(self) -> None:
@@ -1356,6 +1499,29 @@ class CliPackageTests(unittest.TestCase):
         skill = (root / "skills" / "imperium-thirdus" / "SKILL.md").read_text(encoding="utf-8")
         self.assertNotRegex(skill, r"(?i)[A-Z]:\\Users\\")
         self.assertIn("Get-Command imperium-thirdus", skill)
+        self.assertIn("mode=ro", (root / "src" / "imperium_thirdus" / "store.py").read_text(encoding="utf-8"))
+
+    def test_status_reads_local_state_without_starting_nested_sdk_or_cli(self) -> None:
+        class RuntimeThatMustNotStart:
+            async def start(self) -> dict[str, object]:
+                raise AssertionError("read-only status started a nested Codex SDK")
+
+        async def exercise() -> dict[str, object]:
+            with tempfile.TemporaryDirectory() as directory:
+                store = StateStore(Path(directory) / "state.sqlite3")
+                controller = ThirdusController(
+                    store, RuntimeThatMustNotStart(),
+                    FakeRegistry(Capability(id="test", description="test", path=directory)),
+                )
+                return await _status(controller)
+
+        from unittest.mock import patch
+
+        with patch.object(subprocess, "run", side_effect=AssertionError("status spawned a child process")):
+            result = asyncio.run(exercise())
+        self.assertEqual(result["auth"]["auth_mode"], "not_checked")
+        self.assertIsNone(result["auth"]["requires_openai_auth"])
+        self.assertIn("checked before execution", result["auth"]["execution_authentication"])
 
 
 if __name__ == "__main__":

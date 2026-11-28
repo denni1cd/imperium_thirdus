@@ -28,15 +28,25 @@ def _json(value: Any) -> str:
 class StateStore:
     """Durable store with transactionally unique event-dispatch claims."""
 
-    def __init__(self, database: Path) -> None:
+    def __init__(self, database: Path, *, read_only: bool = False) -> None:
         self.database = Path(database).expanduser().resolve()
-        self.database.parent.mkdir(parents=True, exist_ok=True)
         self._lock = RLock()
-        self._initialize()
+        self.read_only = read_only
+        if read_only:
+            if not self.database.is_file():
+                raise FileNotFoundError(f"Thirdus state database does not exist: {self.database}")
+        else:
+            self.database.parent.mkdir(parents=True, exist_ok=True)
+            self._initialize()
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        connection = sqlite3.connect(self.database, timeout=15, isolation_level="IMMEDIATE")
+        if self.read_only:
+            connection = sqlite3.connect(
+                f"{self.database.as_uri()}?mode=ro", uri=True, timeout=15, isolation_level=None
+            )
+        else:
+            connection = sqlite3.connect(self.database, timeout=15, isolation_level="IMMEDIATE")
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
         connection.execute("PRAGMA busy_timeout = 15000")

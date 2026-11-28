@@ -1,0 +1,20 @@
+{
+  "observed_at": "2026-11-28",
+  "kind": "installed-thirdus-cli-read-only-status",
+  "surface": "local PowerShell CLI; not ChatGPT Work",
+  "executable": "C:\\Users\\Zero\\python_projects\\ai\\imperium_thirdus\\.venv\\Scripts\\imperium-thirdus.exe",
+  "data_dir": "C:\\Users\\Zero\\AppData\\Local\\ImperiumThirdus",
+  "exit_code": 0,
+  "status": {
+    "auth": {
+      "auth_mode": "not_checked",
+      "requires_openai_auth": null,
+      "authentication_check": "skipped by read-only status",
+      "execution_authentication": "ChatGPT subscription and live rate limits are checked before execution"
+    },
+    "database": "C:\\Users\\Zero\\AppData\\Local\\ImperiumThirdus\\state.sqlite3",
+    "objectives": [],
+    "active_executions": []
+  },
+  "objectives_created": 0
+}
