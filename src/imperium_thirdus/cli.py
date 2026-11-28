@@ -159,6 +159,7 @@ async def _run(args: argparse.Namespace) -> None:
             task = controller._tasks.get(receipt["execution_id"])
             if task is not None:
                 await task
+            await controller.wait_for_local_tasks()
             _print_json({**receipt, "objective": await controller.get_objective(receipt["objective_id"])})
         elif args.command == "approve-contract":
             _print_json(await controller.approve_objective(args.objective_id))
@@ -173,12 +174,11 @@ async def _run(args: argparse.Namespace) -> None:
             task = controller._tasks.get(args.execution_id)
             if task is not None:
                 await task
+            await controller.wait_for_local_tasks()
             _print_json(result)
         elif args.command == "replay-dispatches":
             outcomes = await controller.replay_pending_dispatches(args.objective_id)
-            tasks = list(controller._tasks.values())
-            if tasks:
-                await asyncio.gather(*tasks)
+            await controller.wait_for_local_tasks()
             _print_json(outcomes)
         elif args.command == "purge-obsolete":
             _print_json(await controller.purge(args.older_than_utc))

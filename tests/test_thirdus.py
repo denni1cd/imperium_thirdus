@@ -3,7 +3,11 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
+import textwrap
+import time
 import unittest
 
 from imperium_thirdus.context import (
@@ -139,6 +143,172 @@ class ThirdusStoreTests(unittest.TestCase):
         self.assertEqual(stored.contract_id, approval["contract_id"])
         self.assertIsNotNone(stored.decisions[0]["resolved_at"])
 
+    def test_related_status_updates_roll_back_as_one_transaction(self) -> None:
+        objective = self.store.create_objective("request", ["criterion"], str(self.root))
+        execution = self.store.create_execution(objective.id, str(self.root), None)
+        with self.store._connect() as db:
+            db.execute(
+                """CREATE TRIGGER reject_objective_update BEFORE UPDATE ON objectives
+                   BEGIN SELECT RAISE(ABORT, 'forced transaction failure'); END"""
+            )
+
+        with self.assertRaisesRegex(Exception, "forced transaction failure"):
+            self.store.set_execution_status(execution.id, ExecutionStatus.COMPLETED)
+
+        self.assertEqual(self.store.get_execution(execution.id).status, ExecutionStatus.QUEUED)
+        self.assertEqual(self.store.get_objective(objective.id).status, ObjectiveStatus.ACTIVE)
+
+    def test_process_liveness_probe_does_not_terminate_another_process(self) -> None:
+        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            self.assertTrue(StateStore._process_is_alive(process.pid))
+            self.assertIsNone(process.poll())
+        finally:
+            process.terminate()
+            process.wait(timeout=5)
+
+    def test_session_registration_discards_a_dead_process_owner(self) -> None:
+        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        stale_pid = process.pid
+        process.terminate()
+        process.wait(timeout=5)
+
+        self.assertTrue(self.store.register_controller_session("current-session", stale_pid))
+        with self.store._connect() as db:
+            rows = db.execute("SELECT session_id FROM controller_sessions").fetchall()
+        self.assertEqual([row["session_id"] for row in rows], ["current-session"])
+
+    def test_execution_and_dispatch_status_update_roll_back_together(self) -> None:
+        objective = self.store.create_objective("request", ["criterion"], str(self.root))
+        source = self.store.create_execution(objective.id, str(self.root), None)
+        event = self.store.append_event({
+            "execution_id": source.id,
+            "event_key": "terminal:atomic-dispatch",
+            "method": "execution.terminal",
+            "source": "controller_receipt",
+            "payload": {"status": "completed"},
+        })
+        dispatch_key = "atomic-dispatch"
+        self.store.claim_dispatch(
+            dispatch_key, event.id, "reviewer", source_execution_id=source.id, trigger="RETRY"
+        )
+        target = self.store.create_dispatched_execution(
+            dispatch_key, objective.id, source.id, "reviewer", str(self.root)
+        )
+        self.store.set_execution_runtime(target.id, "review-thread", "review-turn")
+        with self.store._connect() as db:
+            db.execute(
+                """CREATE TRIGGER reject_dispatch_update BEFORE UPDATE ON dispatches
+                   BEGIN SELECT RAISE(ABORT, 'forced dispatch update failure'); END"""
+            )
+
+        with self.assertRaisesRegex(Exception, "forced dispatch update failure"):
+            self.store.set_execution_status(
+                target.id, ExecutionStatus.COMPLETED,
+                dispatch_key=dispatch_key, dispatch_status="completed",
+            )
+
+        self.assertEqual(self.store.get_execution(target.id).status, ExecutionStatus.RUNNING)
+        self.assertEqual(self.store.all_dispatches()[0]["status"], "running")
+
+    def test_concurrent_processes_cannot_overwrite_decision_resolution(self) -> None:
+        objective = self.store.create_objective("request", ["criterion"], str(self.root))
+        decision_id = self.store.add_decision(objective.id, None, "choose one")
+        gate = self.root / "decision-gate"
+        gate.mkdir()
+        release = gate / "release"
+        worker_script = textwrap.dedent("""
+            import sqlite3, sys, time
+            from pathlib import Path
+            import imperium_thirdus.store as store_module
+            from imperium_thirdus.store import StateStore
+
+            database, decision_id, label, gate, release = sys.argv[1:]
+            gate = Path(gate)
+            release = Path(release)
+
+            class WatchedConnection(sqlite3.Connection):
+                def execute(self, sql, parameters=()):
+                    result = super().execute(sql, parameters)
+                    normalized = " ".join(sql.lower().split())
+                    if normalized.startswith("select objective_id, resolved_at from decisions"):
+                        (gate / f"selected-{label}").touch()
+                        deadline = time.monotonic() + 8
+                        while not release.exists() and time.monotonic() < deadline:
+                            time.sleep(0.01)
+                    return result
+
+            native_connect = sqlite3.connect
+            def watched_connect(*args, **kwargs):
+                kwargs["factory"] = WatchedConnection
+                return native_connect(*args, **kwargs)
+            store_module.sqlite3.connect = watched_connect
+            (gate / f"started-{label}").touch()
+            store = StateStore(Path(database))
+            try:
+                result = store.resolve_decision(decision_id, f"resolution-{label}")
+                print(f"resolved:{result['resolution']}")
+            except Exception as exc:
+                print(f"rejected:{type(exc).__name__}:{exc}")
+        """)
+        repo_root = Path(__file__).resolve().parents[1]
+        workers = [
+            subprocess.Popen(
+                [sys.executable, "-c", worker_script, str(self.store.database), decision_id,
+                 label, str(gate), str(release)],
+                cwd=repo_root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            for label in ("a", "b")
+        ]
+        try:
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline and not all(
+                (gate / f"started-{label}").exists() for label in ("a", "b")
+            ):
+                time.sleep(0.01)
+            self.assertTrue(all(
+                (gate / f"started-{label}").exists() for label in ("a", "b")
+            ), "both resolution processes did not start")
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline and not all(
+                (gate / f"selected-{label}").exists() for label in ("a", "b")
+            ):
+                time.sleep(0.01)
+            release.touch()
+            outcomes = []
+            for worker in workers:
+                stdout, stderr = worker.communicate(timeout=12)
+                self.assertEqual(worker.returncode, 0, stderr)
+                outcomes.append(stdout.strip())
+            self.assertEqual(sum(item.startswith("resolved:") for item in outcomes), 1, outcomes)
+            self.assertEqual(sum(item.startswith("rejected:ValueError:") for item in outcomes), 1, outcomes)
+            chosen = next(item.removeprefix("resolved:") for item in outcomes if item.startswith("resolved:"))
+            self.assertEqual(self.store.get_objective(objective.id).decisions[0]["resolution"], chosen)
+        finally:
+            release.touch()
+            for worker in workers:
+                if worker.poll() is None:
+                    worker.kill()
+                try:
+                    worker.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    worker.kill()
+                    worker.communicate()
+
+    def test_objective_and_first_execution_creation_roll_back_together(self) -> None:
+        with self.store._connect() as db:
+            db.execute(
+                """CREATE TRIGGER reject_execution_insert BEFORE INSERT ON executions
+                   BEGIN SELECT RAISE(ABORT, 'forced execution insert failure'); END"""
+            )
+
+        with self.assertRaisesRegex(Exception, "forced execution insert failure"):
+            self.store.create_objective_with_execution(
+                "request", ["criterion"], str(self.root), None
+            )
+
+        self.assertEqual(self.store.list_objectives(), [])
+
     def test_purge_removes_only_hash_matching_managed_files(self) -> None:
         workspace = self.root / "workspace"
         workspace.mkdir()
@@ -216,18 +386,452 @@ class IsolationAndDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.temp.cleanup()
 
     async def test_controller_recovery_does_not_repeat_an_active_turn(self) -> None:
+        class StartedRuntime(FakeRuntime):
+            async def start(self) -> dict[str, str]:
+                return {"auth_mode": "chatgpt"}
+
         objective = self.store.create_objective("request", ["criterion"], str(self.workspace))
         execution = self.store.create_execution(objective.id, str(self.workspace), None)
         self.store.set_execution_runtime(execution.id, "persisted-thread", "persisted-turn")
-        runtime = FakeRuntime()
+        runtime = StartedRuntime()
         controller = ThirdusController(self.store, runtime, FakeRegistry(Capability("x", "p", "d")))
-        outcomes = await controller.recover()
-        self.assertEqual(outcomes[0]["status"], "recoverable")
+        await controller.start()
         self.assertEqual(runtime.inspected, ["persisted-thread"])
         self.assertEqual(self.store.get_execution(execution.id).status, ExecutionStatus.RECOVERABLE)
         self.assertEqual(runtime.interrupt_calls, [])
+        await controller.stop()
 
-    async def test_controller_close_detaches_without_interrupting_active_execution(self) -> None:
+    async def test_start_reconciles_recoverable_execution_again(self) -> None:
+        class CompletedRuntime(FakeRuntime):
+            async def start(self) -> dict[str, str]:
+                return {"auth_mode": "chatgpt"}
+
+            async def inspect_thread(self, thread_id: str) -> dict[str, object]:
+                self.inspected.append(thread_id)
+                return {
+                    "status": "loaded",
+                    "turns": [{"id": "persisted-turn", "status": "completed"}],
+                    "events": [],
+                }
+
+        objective = self.store.create_objective("request", ["criterion"], str(self.workspace))
+        execution = self.store.create_execution(objective.id, str(self.workspace), None)
+        self.store.set_execution_runtime(execution.id, "persisted-thread", "persisted-turn")
+        self.store.set_execution_status(execution.id, ExecutionStatus.RECOVERABLE)
+        runtime = CompletedRuntime()
+        controller = ThirdusController(
+            self.store, runtime, FakeRegistry(Capability("x", "p", "d")), event_rules=[]
+        )
+
+        await controller.start()
+
+        self.assertEqual(runtime.inspected, ["persisted-thread"])
+        self.assertEqual(self.store.get_execution(execution.id).status, ExecutionStatus.COMPLETED)
+        await controller.stop()
+
+    async def test_independent_process_start_does_not_recover_live_execution(self) -> None:
+        database = self.root / "cross-process.sqlite3"
+        ready = self.root / "owner-ready.txt"
+        release = self.root / "owner-release.txt"
+        owner_script = textwrap.dedent("""
+            import asyncio, sys, time
+            from pathlib import Path
+            from imperium_thirdus.controller import ThirdusController
+            from imperium_thirdus.store import StateStore
+
+            class Runtime:
+                async def start(self): return {"auth_mode": "chatgpt"}
+                async def close(self): pass
+                async def inspect_thread(self, thread_id):
+                    return {"status": "loaded", "turns": [{"id": "live-turn", "status": "in_progress"}], "events": []}
+
+            class Registry:
+                async def select(self, *args): raise AssertionError("unexpected capability discovery")
+
+            async def main():
+                store = StateStore(Path(sys.argv[1]))
+                controller = ThirdusController(store, Runtime(), Registry(), event_rules=[])
+                await controller.start()
+                objective = store.create_objective("live fake execution", ["hold"], str(Path(sys.argv[1]).parent))
+                execution = store.create_execution(objective.id, objective.workspace, None)
+                store.set_execution_runtime(execution.id, "live-thread", "live-turn")
+                Path(sys.argv[2]).write_text(execution.id, encoding="utf-8")
+                while not Path(sys.argv[3]).exists():
+                    await asyncio.sleep(0.02)
+                await controller.stop()
+
+            asyncio.run(main())
+        """)
+        probe_script = textwrap.dedent("""
+            import asyncio, sys
+            from pathlib import Path
+            from imperium_thirdus.controller import ThirdusController
+            from imperium_thirdus.store import StateStore
+
+            class Runtime:
+                async def start(self): return {"auth_mode": "chatgpt"}
+                async def close(self): pass
+                async def inspect_thread(self, thread_id):
+                    return {"status": "loaded", "turns": [{"id": "live-turn", "status": "in_progress"}], "events": []}
+
+            class Registry:
+                async def select(self, *args): raise AssertionError("unexpected capability discovery")
+
+            async def main():
+                store = StateStore(Path(sys.argv[1]))
+                controller = ThirdusController(store, Runtime(), Registry(), event_rules=[])
+                await controller.start()
+                print(store.get_execution(sys.argv[2]).status.value)
+                await controller.stop()
+
+            asyncio.run(main())
+        """)
+        repo_root = Path(__file__).resolve().parents[1]
+        owner = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", owner_script, str(database), str(ready), str(release),
+            cwd=repo_root,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            deadline = time.monotonic() + 12
+            while not ready.exists() and owner.returncode is None and time.monotonic() < deadline:
+                await asyncio.sleep(0.025)
+            self.assertTrue(ready.exists(), "owner subprocess did not reach its live execution")
+            execution_id = ready.read_text(encoding="utf-8")
+            probe = await asyncio.create_subprocess_exec(
+                sys.executable, "-c", probe_script, str(database), execution_id,
+                cwd=repo_root,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            probe_out, probe_err = await asyncio.wait_for(probe.communicate(), timeout=15)
+            self.assertEqual(probe.returncode, 0, probe_err.decode("utf-8", errors="replace"))
+            self.assertEqual(probe_out.decode("utf-8").strip(), ExecutionStatus.RUNNING.value)
+            self.assertEqual(StateStore(database).get_execution(execution_id).status, ExecutionStatus.RUNNING)
+        finally:
+            release.touch()
+            try:
+                stdout, stderr = await asyncio.wait_for(owner.communicate(), timeout=12)
+            except TimeoutError:
+                owner.kill()
+                stdout, stderr = await owner.communicate()
+                self.fail(
+                    "owner subprocess did not exit: "
+                    f"{stdout.decode('utf-8', errors='replace')}\n{stderr.decode('utf-8', errors='replace')}"
+                )
+            self.assertEqual(
+                owner.returncode, 0,
+                f"owner subprocess failed: {stdout.decode('utf-8', errors='replace')}\n"
+                f"{stderr.decode('utf-8', errors='replace')}",
+            )
+
+    async def test_independent_processes_cannot_resume_one_execution_twice(self) -> None:
+        database = self.root / "resume-cross-process.sqlite3"
+        gate = self.root / "resume-gate"
+        gate.mkdir()
+        ready = gate / "owner-ready"
+        release = gate / "release"
+        worker_script = textwrap.dedent("""
+            import asyncio, sys
+            from pathlib import Path
+            from imperium_thirdus.codex_runtime import RuntimeTurn
+            from imperium_thirdus.controller import ThirdusController
+            from imperium_thirdus.domain import ExecutionStatus
+            from imperium_thirdus.store import StateStore
+
+            database, role, gate_path = sys.argv[1:]
+            gate = Path(gate_path)
+            release = gate / "release"
+
+            class Runtime:
+                async def start(self): return {"auth_mode": "chatgpt"}
+                async def close(self): pass
+                async def inspect_thread(self, thread_id):
+                    (gate / f"inspected-{role}").touch()
+                    deadline = asyncio.get_running_loop().time() + 10
+                    while not release.exists() and asyncio.get_running_loop().time() < deadline:
+                        await asyncio.sleep(0.01)
+                    return {"status": "loaded", "turns": [], "events": []}
+                async def resume_thread(self, thread_id, workspace, continuation):
+                    (gate / f"resumed-{role}").touch()
+                    return RuntimeTurn(thread_id, f"turn-{role}", None)
+                async def stream(self, turn):
+                    yield {"thread_id": turn.thread_id, "turn_id": turn.turn_id,
+                           "sequence": 1, "method": "turn/completed", "source": "sdk_stream",
+                           "payload": {"turn": {"status": "completed"}}}
+
+            class Registry:
+                async def select(self, *args): raise AssertionError("unexpected capability discovery")
+
+            async def main():
+                store = StateStore(Path(database))
+                controller = ThirdusController(store, Runtime(), Registry(), event_rules=[])
+                await controller.start()
+                if role == "owner":
+                    objective = store.create_objective("resume race", ["one turn"], str(gate))
+                    execution = store.create_execution(objective.id, str(gate), None)
+                    store.set_execution_runtime(execution.id, "resume-thread", "old-turn")
+                    store.set_execution_status(execution.id, ExecutionStatus.RECOVERABLE)
+                    (gate / "execution-id").write_text(execution.id, encoding="utf-8")
+                    (gate / "owner-ready").touch()
+                else:
+                    execution_id = (gate / "execution-id").read_text(encoding="utf-8")
+                execution_id = ((gate / "execution-id").read_text(encoding="utf-8")
+                                if role == "owner" else execution_id)
+                try:
+                    result = await controller.resume(execution_id, f"continue from {role}")
+                    print(f"resumed:{result['status']}")
+                except Exception as exc:
+                    print(f"rejected:{type(exc).__name__}:{exc}")
+                await controller.stop()
+
+            asyncio.run(main())
+        """)
+        repo_root = Path(__file__).resolve().parents[1]
+        owner = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", worker_script, str(database), "owner", str(gate),
+            cwd=repo_root, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        probe = None
+        try:
+            deadline = time.monotonic() + 12
+            while not ready.exists() and owner.returncode is None and time.monotonic() < deadline:
+                await asyncio.sleep(0.025)
+            self.assertTrue(ready.exists(), "owner subprocess did not reach resume inspection")
+            deadline = time.monotonic() + 8
+            while not (gate / "inspected-owner").exists() and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            self.assertTrue((gate / "inspected-owner").exists(), "owner did not claim and inspect execution")
+            probe = await asyncio.create_subprocess_exec(
+                sys.executable, "-c", worker_script, str(database), "probe", str(gate),
+                cwd=repo_root, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )
+            deadline = time.monotonic() + 10
+            while probe.returncode is None and not (gate / "inspected-probe").exists() and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            release.touch()
+            probe_out, probe_err = await asyncio.wait_for(probe.communicate(), timeout=15)
+            owner_out, owner_err = await asyncio.wait_for(owner.communicate(), timeout=15)
+            self.assertEqual(probe.returncode, 0, probe_err.decode("utf-8", errors="replace"))
+            self.assertEqual(owner.returncode, 0, owner_err.decode("utf-8", errors="replace"))
+            self.assertTrue(probe_out.decode("utf-8").strip().startswith("rejected:RuntimeError:"),
+                            probe_out.decode("utf-8", errors="replace"))
+            self.assertFalse((gate / "inspected-probe").exists(), "second process inspected a claimed execution")
+            self.assertTrue((gate / "resumed-owner").exists(), "owner did not resume the execution")
+            self.assertFalse((gate / "resumed-probe").exists(), "second process started a duplicate turn")
+        finally:
+            release.touch()
+            for process in (probe, owner):
+                if process is not None and process.returncode is None:
+                    process.kill()
+                    await process.communicate()
+
+    async def test_explicit_resume_cannot_race_startup_recovery(self) -> None:
+        database = self.root / "recovery-resume-cross-process.sqlite3"
+        gate = self.root / "recovery-resume-gate"
+        gate.mkdir()
+        release = gate / "release"
+        seed = StateStore(database)
+        _, seed_execution = seed.create_objective_with_execution(
+            "recovery and resume race", ["one result"], str(self.workspace), None
+        )
+        seed.set_execution_runtime(seed_execution.id, "recovery-thread", "persisted-turn")
+        seed.set_execution_status(seed_execution.id, ExecutionStatus.RECOVERABLE)
+        worker_script = textwrap.dedent("""
+            import asyncio, sys
+            from pathlib import Path
+            from imperium_thirdus.codex_runtime import RuntimeTurn
+            from imperium_thirdus.controller import ThirdusController
+            from imperium_thirdus.store import StateStore
+
+            database, role, gate_path, execution_id = sys.argv[1:]
+            gate = Path(gate_path)
+            release = gate / "release"
+
+            class Runtime:
+                async def start(self): return {"auth_mode": "chatgpt"}
+                async def close(self): pass
+                async def inspect_thread(self, thread_id):
+                    (gate / f"inspected-{role}").touch()
+                    deadline = asyncio.get_running_loop().time() + 10
+                    while not release.exists() and asyncio.get_running_loop().time() < deadline:
+                        await asyncio.sleep(0.01)
+                    turns = ([{"id": "persisted-turn", "status": "completed"}]
+                             if role == "recovery" else [])
+                    return {"status": "loaded", "turns": turns, "events": []}
+                async def resume_thread(self, thread_id, workspace, continuation):
+                    (gate / "resumed-probe").touch()
+                    return RuntimeTurn(thread_id, "probe-turn", None)
+                async def stream(self, turn):
+                    yield {"thread_id": turn.thread_id, "turn_id": turn.turn_id,
+                           "sequence": 1, "method": "turn/completed", "source": "sdk_stream",
+                           "payload": {"turn": {"status": "completed"}}}
+
+            class Registry:
+                async def select(self, *args): raise AssertionError("unexpected capability discovery")
+
+            async def main():
+                controller = ThirdusController(
+                    StateStore(Path(database)), Runtime(), Registry(), event_rules=[]
+                )
+                await controller.start()
+                if role == "probe":
+                    try:
+                        result = await controller.resume(execution_id, "continue once")
+                        print(f"resumed:{result['status']}")
+                    except Exception as exc:
+                        print(f"rejected:{type(exc).__name__}:{exc}")
+                await controller.stop()
+
+            asyncio.run(main())
+        """)
+        repo_root = Path(__file__).resolve().parents[1]
+        recovery = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", worker_script, str(database), "recovery", str(gate), seed_execution.id,
+            cwd=repo_root, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        probe = None
+        try:
+            deadline = time.monotonic() + 12
+            while not (gate / "inspected-recovery").exists() and recovery.returncode is None and time.monotonic() < deadline:
+                await asyncio.sleep(0.025)
+            self.assertTrue((gate / "inspected-recovery").exists(), "recovery process did not enter inspection")
+            probe = await asyncio.create_subprocess_exec(
+                sys.executable, "-c", worker_script, str(database), "probe", str(gate), seed_execution.id,
+                cwd=repo_root, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )
+            deadline = time.monotonic() + 12
+            while probe.returncode is None and not (gate / "inspected-probe").exists() and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            release.touch()
+            probe_out, probe_err = await asyncio.wait_for(probe.communicate(), timeout=15)
+            recovery_out, recovery_err = await asyncio.wait_for(recovery.communicate(), timeout=15)
+            self.assertEqual(probe.returncode, 0, probe_err.decode("utf-8", errors="replace"))
+            self.assertEqual(recovery.returncode, 0, recovery_err.decode("utf-8", errors="replace"))
+            self.assertTrue(probe_out.decode("utf-8").strip().startswith("rejected:RuntimeError:"),
+                            probe_out.decode("utf-8", errors="replace"))
+            self.assertFalse((gate / "inspected-probe").exists(), "resume inspected while recovery held the claim")
+            self.assertFalse((gate / "resumed-probe").exists(), "resume started a turn over startup recovery")
+            self.assertEqual(seed.get_execution(seed_execution.id).status, ExecutionStatus.COMPLETED)
+        finally:
+            release.touch()
+            for process in (probe, recovery):
+                if process is not None and process.returncode is None:
+                    process.kill()
+                    await process.communicate()
+
+    async def test_recovery_claim_rejects_a_later_execution_resumed_after_snapshot(self) -> None:
+        database = self.root / "recovery-snapshot-race.sqlite3"
+        gate = self.root / "recovery-snapshot-gate"
+        gate.mkdir()
+        release_recovery = gate / "release-recovery"
+        release_probe = gate / "release-probe-stream"
+        seed = StateStore(database)
+        _, first = seed.create_objective_with_execution(
+            "first recovery", ["first"], str(self.workspace), None
+        )
+        seed.set_execution_runtime(first.id, "first-thread", "first-turn")
+        seed.set_execution_status(first.id, ExecutionStatus.RECOVERABLE)
+        _, later = seed.create_objective_with_execution(
+            "later recovery", ["later"], str(self.workspace), None
+        )
+        seed.set_execution_runtime(later.id, "later-thread", "later-turn")
+        seed.set_execution_status(later.id, ExecutionStatus.RECOVERABLE)
+        with seed._connect() as db:
+            db.execute("UPDATE executions SET created_at='2000-01-01T00:00:00+00:00' WHERE id=?", (first.id,))
+            db.execute("UPDATE executions SET created_at='2001-01-01T00:00:00+00:00' WHERE id=?", (later.id,))
+        worker_script = textwrap.dedent("""
+            import asyncio, sys
+            from pathlib import Path
+            from imperium_thirdus.codex_runtime import RuntimeTurn
+            from imperium_thirdus.controller import ThirdusController
+            from imperium_thirdus.store import StateStore
+
+            database, role, gate_path, execution_id = sys.argv[1:]
+            gate = Path(gate_path)
+            release_recovery = gate / "release-recovery"
+            release_probe = gate / "release-probe-stream"
+
+            class Runtime:
+                async def start(self): return {"auth_mode": "chatgpt"}
+                async def close(self): pass
+                async def inspect_thread(self, thread_id):
+                    (gate / f"inspected-{role}-{thread_id}").touch()
+                    if role == "recovery" and thread_id == "first-thread":
+                        deadline = asyncio.get_running_loop().time() + 10
+                        while not release_recovery.exists() and asyncio.get_running_loop().time() < deadline:
+                            await asyncio.sleep(0.01)
+                    turns = ([{"id": "persisted-turn", "status": "completed"}]
+                             if role == "recovery" else [])
+                    return {"status": "loaded", "turns": turns, "events": []}
+                async def resume_thread(self, thread_id, workspace, continuation):
+                    (gate / "resumed-probe").touch()
+                    return RuntimeTurn(thread_id, "probe-turn", None)
+                async def stream(self, turn):
+                    (gate / "probe-streaming").touch()
+                    deadline = asyncio.get_running_loop().time() + 10
+                    while not release_probe.exists() and asyncio.get_running_loop().time() < deadline:
+                        await asyncio.sleep(0.01)
+                    yield {"thread_id": turn.thread_id, "turn_id": turn.turn_id,
+                           "sequence": 1, "method": "turn/completed", "source": "sdk_stream",
+                           "payload": {"turn": {"status": "completed"}}}
+
+            class Registry:
+                async def select(self, *args): raise AssertionError("unexpected capability discovery")
+
+            async def main():
+                store = StateStore(Path(database))
+                controller = ThirdusController(store, Runtime(), Registry(), event_rules=[])
+                await controller.start()
+                if role == "probe":
+                    result = await controller.resume(execution_id, "continue later execution")
+                    print(f"resumed:{result['status']}")
+                    await controller.stop()
+                else:
+                    await controller.stop()
+
+            asyncio.run(main())
+        """)
+        repo_root = Path(__file__).resolve().parents[1]
+        recovery = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", worker_script, str(database), "recovery", str(gate), later.id,
+            cwd=repo_root, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        probe = None
+        try:
+            deadline = time.monotonic() + 12
+            while not (gate / "inspected-recovery-first-thread").exists() and recovery.returncode is None and time.monotonic() < deadline:
+                await asyncio.sleep(0.025)
+            self.assertTrue((gate / "inspected-recovery-first-thread").exists(), "recovery did not claim first execution")
+            probe = await asyncio.create_subprocess_exec(
+                sys.executable, "-c", worker_script, str(database), "probe", str(gate), later.id,
+                cwd=repo_root, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )
+            deadline = time.monotonic() + 12
+            while not (gate / "probe-streaming").exists() and probe.returncode is None and time.monotonic() < deadline:
+                await asyncio.sleep(0.025)
+            self.assertTrue((gate / "probe-streaming").exists(), "probe did not resume later execution")
+            self.assertEqual(seed.get_execution(later.id).status, ExecutionStatus.RUNNING)
+            release_recovery.touch()
+            recovery_out, recovery_err = await asyncio.wait_for(recovery.communicate(), timeout=15)
+            self.assertEqual(recovery.returncode, 0, recovery_err.decode("utf-8", errors="replace"))
+            self.assertFalse((gate / "inspected-recovery-later-thread").exists(),
+                             "recovery reconciled a row after its snapshotted status changed")
+            self.assertEqual(seed.get_execution(later.id).status, ExecutionStatus.RUNNING)
+            release_probe.touch()
+            probe_out, probe_err = await asyncio.wait_for(probe.communicate(), timeout=15)
+            self.assertEqual(probe.returncode, 0, probe_err.decode("utf-8", errors="replace"))
+            self.assertEqual(seed.get_execution(later.id).status, ExecutionStatus.COMPLETED)
+        finally:
+            release_recovery.touch()
+            release_probe.touch()
+            for process in (probe, recovery):
+                if process is not None and process.returncode is None:
+                    process.kill()
+                    await process.communicate()
+
+    async def test_shutdown_does_not_mutate_an_unowned_active_execution(self) -> None:
         objective = self.store.create_objective("request", ["criterion"], str(self.workspace))
         execution = self.store.create_execution(objective.id, str(self.workspace), None)
         self.store.set_execution_runtime(execution.id, "persisted-thread", "persisted-turn")
@@ -235,8 +839,26 @@ class IsolationAndDispatchTests(unittest.IsolatedAsyncioTestCase):
         controller = ThirdusController(self.store, runtime, FakeRegistry(Capability("x", "p", "d")))
         await controller.stop()
         methods = [event.method for event in self.store.list_events(execution.id)]
-        self.assertIn("execution.controller_detaching", methods)
+        self.assertNotIn("execution.controller_detaching", methods)
+        self.assertEqual(self.store.get_execution(execution.id).status, ExecutionStatus.RUNNING)
         self.assertEqual(runtime.interrupt_calls, [])
+        self.assertTrue(runtime.closed)
+
+    async def test_shutdown_waits_for_dispatched_investigation_to_finish(self) -> None:
+        runtime = FakeRuntime()
+        controller = ThirdusController(
+            self.store, runtime, FakeRegistry(Capability("x", "p", "d")), event_rules=[]
+        )
+        completed = asyncio.Event()
+
+        async def investigation() -> None:
+            await asyncio.sleep(0.04)
+            completed.set()
+
+        controller._spawn("dispatched-investigation", investigation())
+        await controller.stop()
+
+        self.assertTrue(completed.is_set())
         self.assertTrue(runtime.closed)
 
     async def test_two_executions_run_and_interact_independently(self) -> None:
@@ -344,6 +966,110 @@ class IsolationAndDispatchTests(unittest.IsolatedAsyncioTestCase):
         skipped = await dispatcher.dispatch(review_event, "execution.completed", review_execution.id)
         self.assertEqual(skipped[0]["status"], "skipped")
 
+    async def test_blocked_dispatch_retries_after_capability_resolution_recovers(self) -> None:
+        objective = self.store.create_objective(
+            "original objective", ["criterion"], str(self.workspace),
+            investigate_on_completion=True, contract_approved=True,
+        )
+        source = self.store.create_execution(objective.id, str(self.workspace), None)
+        event = self.store.append_event({
+            "execution_id": source.id,
+            "event_key": "terminal:retry-capability",
+            "method": "execution.terminal",
+            "source": "controller_receipt",
+            "payload": {"status": "completed"},
+        })
+        capability = Capability("reviewer", "C:/skills/reviewer/SKILL.md", "review")
+
+        class FailOnceRegistry:
+            def __init__(self) -> None:
+                self.attempts = 0
+
+            async def select(self, _workspace: str, _capability_id: str) -> Capability:
+                self.attempts += 1
+                if self.attempts == 1:
+                    raise RuntimeError("temporary discovery failure")
+                return capability
+
+        class StartingExecutor:
+            async def start_investigation(self, **kwargs: object) -> None:
+                target = kwargs["target_execution"]
+                self_store.set_execution_runtime(target.id, "review-thread", "review-turn")
+
+        self_store = self.store
+        dispatcher = EventDispatcher(
+            self.store,
+            FailOnceRegistry(),
+            StartingExecutor(),
+            [{"event_type": "execution.completed", "capability_id": "reviewer", "trigger": "RETRY",
+              "package_builder": "fixture", "assignment_builder": "fixture"}],
+            package_builders={"fixture": lambda **_: {}},
+            assignment_builders={"fixture": lambda *_: "review"},
+        )
+
+        first = await dispatcher.dispatch(event, "execution.completed", source.id)
+        second = await dispatcher.dispatch(event, "execution.completed", source.id)
+
+        self.assertEqual(first[0]["status"], "blocked")
+        self.assertEqual(second[0]["status"], "running")
+        dispatch = self.store.list_dispatches(objective.id)[0]
+        target = self.store.get_execution(dispatch["target_execution_id"])
+        self.assertEqual(dispatch["status"], "running")
+        self.assertEqual(target.status, ExecutionStatus.RUNNING)
+        self.assertEqual(len(self.store.list_executions(objective.id)), 2)
+
+    async def test_failed_dispatch_preparation_reuses_target_without_orphaning_queue(self) -> None:
+        objective = self.store.create_objective(
+            "original objective", ["criterion"], str(self.workspace),
+            investigate_on_completion=True, contract_approved=True,
+        )
+        source = self.store.create_execution(objective.id, str(self.workspace), None)
+        event = self.store.append_event({
+            "execution_id": source.id,
+            "event_key": "terminal:retry-preparation",
+            "method": "execution.terminal",
+            "source": "controller_receipt",
+            "payload": {"status": "completed"},
+        })
+        capability = Capability("reviewer", "C:/skills/reviewer/SKILL.md", "review")
+
+        class FailOnceExecutor:
+            def __init__(self) -> None:
+                self.attempts = 0
+
+            async def start_investigation(self, **kwargs: object) -> None:
+                self.attempts += 1
+                if self.attempts == 1:
+                    raise RuntimeError("temporary package preparation failure")
+                target = kwargs["target_execution"]
+                self_store.set_execution_runtime(target.id, "review-thread", "review-turn")
+
+        self_store = self.store
+        dispatcher = EventDispatcher(
+            self.store,
+            FakeRegistry(capability),
+            FailOnceExecutor(),
+            [{"event_type": "execution.completed", "capability_id": "reviewer", "trigger": "RETRY",
+              "package_builder": "fixture", "assignment_builder": "fixture"}],
+            package_builders={"fixture": lambda **_: {}},
+            assignment_builders={"fixture": lambda *_: "review"},
+        )
+
+        first = await dispatcher.dispatch(event, "execution.completed", source.id)
+        dispatch = self.store.list_dispatches(objective.id)[0]
+        target_id = dispatch["target_execution_id"]
+        self.assertEqual(first[0]["status"], "blocked")
+        self.assertEqual(dispatch["status"], "blocked")
+        self.assertEqual(self.store.get_execution(target_id).status, ExecutionStatus.RECOVERABLE)
+
+        second = await dispatcher.dispatch(event, "execution.completed", source.id)
+
+        self.assertEqual(second[0]["status"], "running")
+        dispatch = self.store.list_dispatches(objective.id)[0]
+        self.assertEqual(dispatch["target_execution_id"], target_id)
+        self.assertEqual(self.store.get_execution(target_id).status, ExecutionStatus.RUNNING)
+        self.assertEqual(len(self.store.list_executions(objective.id)), 2)
+
     async def test_investigation_assignment_excludes_commissioner_context(self) -> None:
         sentinel = "SYNTHETIC_PREFERRED_VERDICT_FAILURE_7F0A"
         assignment = build_investigation_assignment("C:/evidence/event.json", "MAJOR_MILESTONE")
@@ -425,6 +1151,12 @@ class CliPackageTests(unittest.TestCase):
         self.assertFalse((root / ".agents").exists())
         self.assertFalse((root / "src" / "imperium_thirdus" / "mcp_server.py").exists())
         self.assertNotIn('"mcp"', (root / "pyproject.toml").read_text(encoding="utf-8"))
+
+    def test_skill_invocation_does_not_embed_a_machine_install_path(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        skill = (root / "skills" / "imperium-thirdus" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertNotRegex(skill, r"(?i)[A-Z]:\\Users\\")
+        self.assertIn("Get-Command imperium-thirdus", skill)
 
 
 if __name__ == "__main__":

@@ -9,10 +9,12 @@ Use the local Thirdus controller for work that must persist across conversations
 
 ## Command interface
 
-Run the installed CLI from PowerShell:
+Resolve and run the installed CLI from PowerShell:
 
 ```powershell
-$thirdus = 'C:\Users\Zero\python_projects\ai\imperium_thirdus\.venv\Scripts\imperium-thirdus.exe'
+$userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+if ($userPath) { $env:Path = "$userPath;$env:Path" }
+$thirdus = (Get-Command imperium-thirdus -ErrorAction Stop).Source
 & $thirdus status
 ```
 

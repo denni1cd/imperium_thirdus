@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import ctypes
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
 from threading import RLock
-from typing import Any
+from typing import Any, Iterator
 import uuid
 
 from .domain import Execution, ExecutionEvent, ExecutionStatus, Objective, ObjectiveStatus
@@ -31,12 +34,20 @@ class StateStore:
         self._lock = RLock()
         self._initialize()
 
-    def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.database, timeout=15, isolation_level=None)
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        connection = sqlite3.connect(self.database, timeout=15, isolation_level="IMMEDIATE")
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
         connection.execute("PRAGMA busy_timeout = 15000")
-        return connection
+        try:
+            yield connection
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
 
     def _initialize(self) -> None:
         with self._lock, self._connect() as db:
@@ -122,6 +133,17 @@ class StateStore:
                     updated_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS dispatches_status_idx ON dispatches(status, updated_at);
+                CREATE TABLE IF NOT EXISTS controller_sessions (
+                    session_id TEXT PRIMARY KEY,
+                    process_id INTEGER NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS execution_claims (
+                    execution_id TEXT PRIMARY KEY REFERENCES executions(id) ON DELETE CASCADE,
+                    owner_session_id TEXT NOT NULL REFERENCES controller_sessions(session_id) ON DELETE CASCADE,
+                    operation TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
                 PRAGMA user_version = 1;
                 """
             )
@@ -172,11 +194,49 @@ class StateStore:
             )
         return self.get_execution(execution_id)
 
-    def set_execution_runtime(self, execution_id: str, thread_id: str, turn_id: str | None) -> None:
+    def create_objective_with_execution(
+        self,
+        original_request: str,
+        requirements: list[str],
+        workspace: str,
+        capability_id: str | None,
+        *,
+        investigate_on_completion: bool = False,
+        contract_id: str | None = None,
+    ) -> tuple[Objective, Execution]:
+        """Create the objective and its first execution as one durable unit."""
+        now = _now()
+        objective_id = f"obj-{uuid.uuid4().hex[:12]}"
+        execution_id = f"exe-{uuid.uuid4().hex[:12]}"
+        resolved_workspace = str(Path(workspace).resolve())
         with self._lock, self._connect() as db:
             db.execute(
+                """INSERT INTO objectives
+                   (id, original_request, requirements_json, workspace, status,
+                    investigate_on_completion, contract_id, contract_approved, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)""",
+                (objective_id, original_request, _json(requirements), resolved_workspace,
+                 ObjectiveStatus.ACTIVE.value, int(investigate_on_completion), contract_id, now, now),
+            )
+            db.execute(
+                """INSERT INTO executions
+                   (id, objective_id, kind, capability_id, workspace, status, created_at)
+                   VALUES (?, ?, 'objective', ?, ?, ?, ?)""",
+                (execution_id, objective_id, capability_id, resolved_workspace,
+                 ExecutionStatus.QUEUED.value, now),
+            )
+        return self.get_objective(objective_id), self.get_execution(execution_id)
+
+    def set_execution_runtime(self, execution_id: str, thread_id: str, turn_id: str | None) -> None:
+        with self._lock, self._connect() as db:
+            now = _now()
+            db.execute(
                 "UPDATE executions SET thread_id=?, turn_id=?, status=?, started_at=COALESCE(started_at, ?) WHERE id=?",
-                (thread_id, turn_id, ExecutionStatus.RUNNING.value, _now(), execution_id),
+                (thread_id, turn_id, ExecutionStatus.RUNNING.value, now, execution_id),
+            )
+            db.execute(
+                "UPDATE dispatches SET status='running', error=NULL, updated_at=? WHERE target_execution_id=?",
+                (now, execution_id),
             )
 
     def set_execution_turn(self, execution_id: str, turn_id: str) -> None:
@@ -190,7 +250,11 @@ class StateStore:
         *,
         result: str | None = None,
         error: str | None = None,
+        dispatch_key: str | None = None,
+        dispatch_status: str | None = None,
     ) -> None:
+        if (dispatch_key is None) != (dispatch_status is None):
+            raise ValueError("dispatch_key and dispatch_status must be supplied together")
         terminal = status in {
             ExecutionStatus.COMPLETED,
             ExecutionStatus.FAILED,
@@ -207,6 +271,26 @@ class StateStore:
                 (status.value, result, error, int(terminal), _now(), execution_id),
             )
             db.execute("UPDATE objectives SET updated_at=? WHERE id=?", (_now(), row["objective_id"]))
+            if dispatch_key is not None and dispatch_status is not None:
+                db.execute(
+                    """UPDATE dispatches SET status=?, target_execution_id=?, error=?, updated_at=?
+                       WHERE dispatch_key=?""",
+                    (dispatch_status, execution_id, error, _now(), dispatch_key),
+                )
+            else:
+                dispatch_status_by_execution = {
+                    ExecutionStatus.QUEUED: "queued",
+                    ExecutionStatus.RUNNING: "running",
+                    ExecutionStatus.RECOVERABLE: "recoverable",
+                    ExecutionStatus.COMPLETED: "completed",
+                    ExecutionStatus.FAILED: "failed",
+                    ExecutionStatus.INTERRUPTED: "interrupted",
+                }
+                db.execute(
+                    """UPDATE dispatches SET status=?, error=?, updated_at=?
+                       WHERE target_execution_id=?""",
+                    (dispatch_status_by_execution[status], error, _now(), execution_id),
+                )
 
     def set_objective_status(
         self, objective_id: str, status: ObjectiveStatus, result: str | None = None
@@ -252,13 +336,18 @@ class StateStore:
 
     def resolve_decision(self, decision_id: str, resolution: str) -> dict[str, Any]:
         with self._lock, self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT objective_id, resolved_at FROM decisions WHERE id=?", (decision_id,)).fetchone()
             if row is None:
                 raise KeyError(f"Unknown decision {decision_id}")
             if row["resolved_at"] is not None:
                 raise ValueError(f"Decision {decision_id} is already resolved")
-            db.execute("UPDATE decisions SET resolved_at=?, resolution=? WHERE id=?",
-                       (_now(), resolution, decision_id))
+            changed = db.execute(
+                "UPDATE decisions SET resolved_at=?, resolution=? WHERE id=? AND resolved_at IS NULL",
+                (_now(), resolution, decision_id),
+            ).rowcount
+            if changed != 1:
+                raise ValueError(f"Decision {decision_id} is already resolved")
             pending = db.execute(
                 "SELECT COUNT(*) FROM decisions WHERE objective_id=? AND resolved_at IS NULL",
                 (row["objective_id"],),
@@ -269,6 +358,70 @@ class StateStore:
         with self._connect() as db:
             result = db.execute("SELECT * FROM decisions WHERE id=?", (decision_id,)).fetchone()
         return dict(result)
+
+    def claim_execution_resume(self, execution_id: str, session_id: str) -> bool:
+        """Atomically claim a persisted execution before inspecting or resuming its Codex thread."""
+        return self._claim_execution_operation(
+            execution_id,
+            session_id,
+            operation="resume",
+            eligible_statuses={ExecutionStatus.INTERRUPTED, ExecutionStatus.RECOVERABLE},
+        )
+
+    def claim_execution_recovery(
+        self, execution_id: str, session_id: str, expected_status: ExecutionStatus
+    ) -> bool:
+        """Exclude explicit resume while startup reconciles persisted Codex state."""
+        return self._claim_execution_operation(
+            execution_id,
+            session_id,
+            operation="recovery",
+            expected_status=expected_status,
+            eligible_statuses={
+                ExecutionStatus.QUEUED,
+                ExecutionStatus.RUNNING,
+                ExecutionStatus.RECOVERABLE,
+            },
+        )
+
+    def _claim_execution_operation(
+        self,
+        execution_id: str,
+        session_id: str,
+        *,
+        operation: str,
+        expected_status: ExecutionStatus | None = None,
+        eligible_statuses: set[ExecutionStatus],
+    ) -> bool:
+        with self._lock, self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            session = db.execute(
+                "SELECT 1 FROM controller_sessions WHERE session_id=?", (session_id,)
+            ).fetchone()
+            if session is None:
+                raise RuntimeError("Controller must be started before resuming an execution")
+            execution = db.execute(
+                "SELECT status FROM executions WHERE id=?", (execution_id,)
+            ).fetchone()
+            if execution is None:
+                raise KeyError(f"Unknown execution {execution_id}")
+            if expected_status is not None and execution["status"] != expected_status.value:
+                return False
+            if execution["status"] not in {status.value for status in eligible_statuses}:
+                return False
+            cursor = db.execute(
+                "INSERT OR IGNORE INTO execution_claims(execution_id, owner_session_id, operation, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                (execution_id, session_id, operation, _now()),
+            )
+            return cursor.rowcount == 1
+
+    def release_execution_claim(self, execution_id: str, session_id: str) -> None:
+        with self._lock, self._connect() as db:
+            db.execute(
+                "DELETE FROM execution_claims WHERE execution_id=? AND owner_session_id=?",
+                (execution_id, session_id),
+            )
 
     def resolve_decisions(self, objective_id: str) -> None:
         with self._lock, self._connect() as db:
@@ -424,8 +577,9 @@ class StateStore:
 
     def active_executions(self) -> list[Execution]:
         with self._connect() as db:
-            rows = db.execute("SELECT * FROM executions WHERE status IN (?, ?) ORDER BY created_at",
-                              (ExecutionStatus.QUEUED.value, ExecutionStatus.RUNNING.value)).fetchall()
+            rows = db.execute("SELECT * FROM executions WHERE status IN (?, ?, ?) ORDER BY created_at",
+                              (ExecutionStatus.QUEUED.value, ExecutionStatus.RUNNING.value,
+                               ExecutionStatus.RECOVERABLE.value)).fetchall()
         return [self._execution(row) for row in rows]
 
     def claim_dispatch(
@@ -439,6 +593,7 @@ class StateStore:
     ) -> bool:
         now = _now()
         with self._lock, self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             cursor = db.execute(
                 """INSERT OR IGNORE INTO dispatches
                    (dispatch_key, source_event_id, source_execution_id, capability_id, trigger,
@@ -446,7 +601,68 @@ class StateStore:
                    VALUES (?, ?, ?, ?, ?, 'claimed', ?, ?)""",
                 (dispatch_key, event_id, source_execution_id, capability_id, trigger, now, now),
             )
-        return cursor.rowcount == 1
+            if cursor.rowcount == 1:
+                return True
+            row = db.execute(
+                "SELECT status, target_execution_id FROM dispatches WHERE dispatch_key=?",
+                (dispatch_key,),
+            ).fetchone()
+            if row is None or row["status"] != "blocked":
+                return False
+            target_id = row["target_execution_id"]
+            if target_id:
+                target = db.execute(
+                    "SELECT status, thread_id FROM executions WHERE id=?", (target_id,)
+                ).fetchone()
+                if target is None:
+                    db.execute(
+                        "UPDATE dispatches SET target_execution_id=NULL WHERE dispatch_key=?",
+                        (dispatch_key,),
+                    )
+                elif target["thread_id"] is not None:
+                    return False
+                else:
+                    db.execute(
+                        "UPDATE executions SET status=?, error=NULL WHERE id=?",
+                        (ExecutionStatus.QUEUED.value, target_id),
+                    )
+                    db.execute(
+                        "UPDATE objectives SET updated_at=? WHERE id=(SELECT objective_id FROM executions WHERE id=?)",
+                        (now, target_id),
+                    )
+            db.execute(
+                "UPDATE dispatches SET status='claimed', error=NULL, updated_at=? WHERE dispatch_key=?",
+                (now, dispatch_key),
+            )
+            return True
+
+    def block_dispatch(self, dispatch_key: str, error: str) -> None:
+        """Block one route and release any never-started queued target for a safe retry."""
+        now = _now()
+        with self._lock, self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT target_execution_id FROM dispatches WHERE dispatch_key=?", (dispatch_key,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown dispatch {dispatch_key}")
+            db.execute(
+                "UPDATE dispatches SET status='blocked', error=?, updated_at=? WHERE dispatch_key=?",
+                (error, now, dispatch_key),
+            )
+            if row["target_execution_id"]:
+                target_id = row["target_execution_id"]
+                changed = db.execute(
+                    """UPDATE executions SET status=?, error=?
+                       WHERE id=? AND thread_id IS NULL AND status=?""",
+                    (ExecutionStatus.RECOVERABLE.value, error, target_id,
+                     ExecutionStatus.QUEUED.value),
+                ).rowcount
+                if changed:
+                    db.execute(
+                        "UPDATE objectives SET updated_at=? WHERE id=(SELECT objective_id FROM executions WHERE id=?)",
+                        (now, target_id),
+                    )
 
     def create_dispatched_execution(
         self,
@@ -484,6 +700,63 @@ class StateStore:
                    error=?, updated_at=? WHERE dispatch_key=?""",
                 (status, target_execution_id, error, _now(), dispatch_key),
             )
+
+    @staticmethod
+    def _process_is_alive(process_id: int) -> bool:
+        if process_id <= 0:
+            return False
+        if os.name == "nt":
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = (ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong)
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            kernel32.WaitForSingleObject.argtypes = (ctypes.c_void_p, ctypes.c_ulong)
+            kernel32.WaitForSingleObject.restype = ctypes.c_ulong
+            kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
+            kernel32.CloseHandle.restype = ctypes.c_int
+            synchronize = 0x00100000
+            handle = kernel32.OpenProcess(synchronize, 0, process_id)
+            if not handle:
+                # Access denied can still mean a protected live process. Treat
+                # uncertainty as live so startup never recovers work unsafely.
+                return ctypes.get_last_error() != 87  # ERROR_INVALID_PARAMETER means no such PID.
+            try:
+                return kernel32.WaitForSingleObject(handle, 0) == 0x00000102  # WAIT_TIMEOUT
+            finally:
+                kernel32.CloseHandle(handle)
+        try:
+            os.kill(process_id, 0)
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+        return True
+
+    def register_controller_session(self, session_id: str, process_id: int) -> bool:
+        """Register this process and report whether it may reconcile shared executions."""
+        with self._lock, self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            rows = db.execute(
+                "SELECT session_id, process_id FROM controller_sessions"
+            ).fetchall()
+            live_controller_session = False
+            for row in rows:
+                existing_id = row["session_id"]
+                existing_pid = int(row["process_id"])
+                if existing_id == session_id:
+                    continue
+                if self._process_is_alive(existing_pid):
+                    live_controller_session = True
+                else:
+                    db.execute("DELETE FROM controller_sessions WHERE session_id=?", (existing_id,))
+            db.execute(
+                "INSERT OR REPLACE INTO controller_sessions(session_id, process_id, created_at) VALUES (?, ?, ?)",
+                (session_id, process_id, _now()),
+            )
+            return not live_controller_session
+
+    def unregister_controller_session(self, session_id: str) -> None:
+        with self._lock, self._connect() as db:
+            db.execute("DELETE FROM controller_sessions WHERE session_id=?", (session_id,))
 
     def list_dispatches(self, objective_id: str) -> list[dict[str, Any]]:
         with self._connect() as db:

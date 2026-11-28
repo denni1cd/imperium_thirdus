@@ -92,7 +92,9 @@ class EventDispatcher:
                     "capability_id": capability.id,
                 })
             except Exception as exc:
-                self.store.set_dispatch(dispatch_key, "blocked", error=f"{type(exc).__name__}: {exc}")
+                self.store.block_dispatch(
+                    dispatch_key, f"{type(exc).__name__}: {exc}"
+                )
                 outcomes.append({
                     "status": "blocked",
                     "dispatch_key": dispatch_key,
