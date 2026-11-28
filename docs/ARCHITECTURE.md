@@ -1,26 +1,25 @@
 # Architecture
 
-Thirdus is a deterministic controller around the native Codex SDK. It stores state and dispatch policy; the selected installed skill retains its own reasoning workflow.
+Thirdus is a deterministic controller around the native Codex SDK. Its conventional skill describes when and how to use it; the Python CLI invokes the existing controller and SQLite store.
 
 ```mermaid
 flowchart LR
-    W[ChatGPT Desktop Work] -->|local plugin / stdio MCP| M[MCP server]
-    M --> C[Thirdus controller]
-    C <--> S[(SQLite state and evidence)]
+    S[Imperium Thirdus SKILL.md] -->|local CLI commands| C[Thirdus controller]
+    C <--> D[(SQLite state and evidence)]
     C --> R[Capability registry]
     R -->|native discovery| X[Codex App Server]
     C -->|separate persistent thread| X
-    X --> A[Installed Codex skill]
+    X --> A[Selected installed Codex skill]
     C -->|policy route + fresh assignment| I[Adeptus Inquisition]
-    I -->|inspect evidence package| S
+    I -->|inspect evidence package| D
 ```
 
 ## Boundaries
 
-- **Work plugin:** exposes the local MCP tools and onboarding instructions. A Work conversation is not the record of objective state.
-- **MCP server:** maps tool calls to one controller instance and one local SQLite database.
+- **Skill:** gives Codex operating rules and invokes the local CLI. It is installed under the user's ordinary `.codex/skills` directory.
+- **CLI:** provides explicit commands for status, discovery, objective lifecycle, evidence, dispatch, and retention. It has no plugin or MCP transport.
 - **Controller:** commissions durable objectives, creates independent Codex threads, captures events, targets interactions by execution ID, recovers persisted turns, and dispatches eligible terminal events.
-- **Capability registry:** queries the native runtime for the capabilities available in the assigned workspace. Engine behavior is selected from discovered metadata and policy data rather than a hardcoded founding-skill branch.
+- **Capability registry:** queries the native runtime for capabilities available in the assigned workspace. Engine behavior is selected from discovered metadata and policy data rather than a hardcoded founding-skill branch.
 - **Codex runtime:** uses the official Python SDK for turns and a narrow App Server bridge for operations not exposed by the SDK, including complete paginated history, child-thread enumeration, and recovery.
 - **SQLite store:** persists objectives, frozen contract state, execution relationships, event payloads with hashes, decisions, artifacts, and idempotent dispatch claims.
 - **Event route data:** `src/imperium_thirdus/event_routes.json` maps eligible terminal events to Inquisition. The controller claims dispatches transactionally; replaying the same source event cannot create a second review.
@@ -33,7 +32,9 @@ The evidence envelope is bounded by what the SDK and App Server expose. Thirdus 
 
 ## Lifecycle and safety
 
-Each objective may have multiple executions. An execution stores its native thread and turn identifiers. A controller shutdown detaches local stream observation without sending a Codex interrupt. On startup, Thirdus reconciles saved thread and turn state before deciding whether execution is active, completed, failed, interrupted, or recoverable; it does not resubmit an uncertain original prompt.
+Each objective may have multiple executions. An execution stores its native thread and turn identifiers. A CLI process shutdown detaches local stream observation without sending a Codex interrupt. On a normal controller startup, Thirdus reconciles saved thread and turn state before deciding whether execution is active, completed, failed, interrupted, or recoverable; it does not resubmit an uncertain original prompt.
+
+The `status` command is deliberately read-only apart from native authentication: it does not reconcile executions or replay pending dispatches. This prevents a status check from triggering an eligible Inquisition execution.
 
 `completed` is a runtime-turn status, not an acceptance judgment. Objective status follows execution lifecycle. The model result and any independent review are separate evidence and must be considered when evaluating requirements.
 
@@ -41,12 +42,10 @@ Inquisition routes require an eligible event, an objective-level review setting,
 
 ## Authentication
 
-The runtime requires existing ChatGPT subscription authentication and rejects truthy `OPENAI_API_KEY` or `CODEX_API_KEY` values. It does not create a key, buy credits, or fall back to API billing. Current authentication and limit readings are captured in live evidence by run; they should not be generalized beyond that timestamp.
+The runtime requires existing ChatGPT subscription authentication and rejects truthy `OPENAI_API_KEY` or `CODEX_API_KEY` values. It does not create a key, buy credits, or fall back to API billing.
 
 ## Known limits
 
-- The local plugin package and stdio MCP server are implemented, but Work UI installation and a Work-originated invocation have not been demonstrated.
-- The M1 live skill runs were started through the native SDK. Workspace and Node tools failed before execution with `app runtime provisioning service is unavailable; refusing helper fallback`, so the skills could not inspect or change project files.
+- The CLI uses the native Codex subscription runtime. A local skill can invoke it only where the project environment and authenticated desktop runtime are available.
 - A completed Codex turn can contain a blocked result. Consumers must inspect the actual result and evidence.
-- The plugin MCP configuration contains this checkout's absolute paths and must be updated for another machine or location.
-- No active turn was shown surviving closure of the originating Work conversation; persistence/recovery was demonstrated for a completed turn, and active-turn non-replay behavior is covered offline.
+- No active turn is guaranteed to survive forced termination of the local CLI process. On a later normal controller operation, persisted runtime history is reconciled before any continuation; uncertain original prompts are never replayed.

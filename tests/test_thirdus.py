@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
-import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -16,7 +14,7 @@ from imperium_thirdus.codex_runtime import CodexRuntime, RuntimeThread, RuntimeT
 from imperium_thirdus.controller import ThirdusController
 from imperium_thirdus.domain import Capability, ExecutionStatus, ObjectiveStatus
 from imperium_thirdus.event_dispatch import EventDispatcher
-from imperium_thirdus.mcp_server import create_server
+from imperium_thirdus.cli import build_parser
 from imperium_thirdus.store import StateStore
 
 
@@ -241,14 +239,28 @@ class IsolationAndDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(runtime.interrupt_calls, [])
         self.assertTrue(runtime.closed)
 
-    async def test_two_objectives_run_and_interact_independently(self) -> None:
+    async def test_two_executions_run_and_interact_independently(self) -> None:
         runtime = GatedRuntime()
         controller = ThirdusController(
             self.store, runtime, FakeRegistry(Capability("x", "p", "d")), event_rules=[]
         )
         controller.auth = {"auth_mode": "chatgpt", "plan_type": "plus"}
-        first = await controller.commission("Write a small summary.", ["Save one sentence."], self.workspace)
-        second = await controller.commission("Count three items.", ["Return the count."], self.workspace)
+        first_objective = self.store.create_objective(
+            "Write a small summary.", ["Save one sentence."], str(self.workspace)
+        )
+        second_objective = self.store.create_objective(
+            "Count three items.", ["Return the count."], str(self.workspace)
+        )
+        first_execution = self.store.create_execution(first_objective.id, str(self.workspace), None)
+        second_execution = self.store.create_execution(second_objective.id, str(self.workspace), None)
+        controller._spawn(
+            first_execution.id,
+            controller._execute(first_execution.id, "Write a small summary.", None),
+        )
+        controller._spawn(
+            second_execution.id,
+            controller._execute(second_execution.id, "Count three items.", None),
+        )
         await asyncio.sleep(0)
         first_turn = f"turn-thread-1"
         second_turn = f"turn-thread-2"
@@ -257,8 +269,8 @@ class IsolationAndDispatchTests(unittest.IsolatedAsyncioTestCase):
                 asyncio.gather(runtime.started[first_turn].wait(), runtime.started[second_turn].wait()),
                 timeout=2,
             )
-            first_execution = self.store.get_execution(first["execution_id"])
-            second_execution = self.store.get_execution(second["execution_id"])
+            first_execution = self.store.get_execution(first_execution.id)
+            second_execution = self.store.get_execution(second_execution.id)
             self.assertNotEqual(first_execution.thread_id, second_execution.thread_id)
             self.assertEqual(first_execution.status, ExecutionStatus.RUNNING)
             self.assertEqual(second_execution.status, ExecutionStatus.RUNNING)
@@ -394,44 +406,25 @@ class IsolationAndDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(event["thread_id"] == "child" for event in snapshot["events"]))
 
 
-class McpPackageTests(unittest.TestCase):
-    def test_server_exposes_objective_tools(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            server = create_server(Path(temp))
-            names = {item.name for item in server._tool_manager.list_tools()}
-        self.assertEqual(server.name, "imperium_thirdus")
-        self.assertIn("thirdus_commission", names)
-        self.assertIn("thirdus_get_evidence", names)
-        self.assertIn("thirdus_replay_dispatches", names)
-        self.assertEqual(len(names), 13)
+class CliPackageTests(unittest.TestCase):
+    def test_cli_exposes_controller_commands(self) -> None:
+        parser = build_parser()
+        subparsers = next(action for action in parser._actions if action.dest == "command")
+        names = set(subparsers.choices)
+        self.assertEqual(names, {
+            "status", "list-capabilities", "list-objectives", "get-objective", "commission",
+            "approve-contract", "message-execution", "resolve-decision", "interrupt-execution",
+            "resume-execution", "get-evidence", "replay-dispatches", "purge-obsolete",
+        })
 
-    def test_local_plugin_manifests_and_skill_are_present(self) -> None:
+    def test_conventional_skill_is_present_without_plugin_or_mcp_files(self) -> None:
         root = Path(__file__).resolve().parents[1]
-        plugin = root / "plugins" / "imperium-thirdus"
-        manifest = json.loads((plugin / "plugin.json").read_text(encoding="utf-8"))
-        mcp_config = json.loads((plugin / "mcp.json").read_text(encoding="utf-8"))
-        marketplace = json.loads((root / ".agents" / "plugins" / "marketplace.json").read_text(encoding="utf-8"))
-        server_config = mcp_config["mcpServers"]["imperium_thirdus"]
-        self.assertEqual(manifest["name"], "imperium-thirdus")
-        self.assertEqual(manifest["version"], "0.1.1")
-        self.assertTrue(manifest["extensions"]["com.openai"]["requires_local_executor"])
-        self.assertEqual(list(mcp_config["mcpServers"]), ["imperium_thirdus"])
-        self.assertEqual(server_config["type"], "stdio")
-        self.assertEqual(server_config["command"], "py")
-        self.assertEqual(server_config["args"], ["-3.10", "-m", "imperium_thirdus.cli", "mcp-stdio"])
-        self.assertEqual(server_config["cwd"], "${PLUGIN_ROOT}")
-        self.assertNotIn("env_vars", server_config)
-        self.assertEqual(
-            server_config["env"]["PYTHONPATH"].split(os.pathsep),
-            [str(root / "src"), str(root / ".venv" / "Lib" / "site-packages")],
-        )
-        self.assertEqual(
-            Path(server_config["env"]["IMPERIUM_THIRDUS_EVENT_RULES"]),
-            root / "src" / "imperium_thirdus" / "event_routes.json",
-        )
-        self.assertEqual(server_config["env"]["LOCALAPPDATA"], r"C:\Users\Zero\AppData\Local")
-        self.assertTrue((plugin / "skills" / "imperium-thirdus" / "SKILL.md").is_file())
-        self.assertEqual(marketplace["plugins"][0]["name"], "imperium-thirdus")
+        skill = root / "skills" / "imperium-thirdus" / "SKILL.md"
+        self.assertTrue(skill.is_file())
+        self.assertFalse((root / "plugins").exists())
+        self.assertFalse((root / ".agents").exists())
+        self.assertFalse((root / "src" / "imperium_thirdus" / "mcp_server.py").exists())
+        self.assertNotIn('"mcp"', (root / "pyproject.toml").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

@@ -1,17 +1,15 @@
 # Imperium Thirdus
 
-Imperium Thirdus is a local objective controller for native Codex skill executions. It keeps objective state in SQLite, starts a separate Codex thread for each execution, and exposes the controller as a local MCP server for ChatGPT Desktop.
+Imperium Thirdus is a local objective controller for native Codex skill executions. It stores durable state in SQLite, starts separate Codex threads for executions, and is operated through a conventional Codex skill backed by a Python command-line interface.
 
 ## Requirements
 
-- Windows with the Codex desktop application authenticated to the existing ChatGPT subscription.
+- Windows with Codex Desktop authenticated to the intended ChatGPT subscription.
 - Python 3.10 or newer.
 - Network access for native Codex operations.
 - No OpenAI API key. The runtime rejects `OPENAI_API_KEY` and `CODEX_API_KEY` so it cannot silently switch to API billing.
 
-The project uses `openai-codex==0.172.0` and `mcp==2.3.0`. It does not include a standalone web or desktop interface.
-
-## Install the local controller
+## Install
 
 From the repository root in PowerShell:
 
@@ -19,52 +17,48 @@ From the repository root in PowerShell:
 py -3.10 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --upgrade pip
 .\.venv\Scripts\python.exe -m pip install -e .
+New-Item -ItemType Directory -Force "$env:USERPROFILE\.codex\skills\imperium-thirdus" | Out-Null
+Copy-Item .\skills\imperium-thirdus\SKILL.md "$env:USERPROFILE\.codex\skills\imperium-thirdus\SKILL.md" -Force
 ```
 
-The repository includes a local plugin marketplace at `.agents/plugins/marketplace.json` and plugin files under `plugins/imperium-thirdus/`. `plugins/imperium-thirdus/mcp.json` currently points to this checkout's absolute Windows paths. If the repository is moved or cloned elsewhere, update its `command`, `cwd`, and `IMPERIUM_THIRDUS_EVENT_RULES` values to the new checkout and virtual environment.
+The controller requires `openai-codex==0.172.0`. It has no MCP dependency or plugin registration.
 
-Install the repository's `imperium-thirdus-local` marketplace in ChatGPT Desktop, make the `Imperium Thirdus` plugin available to a local Work conversation, and confirm connection by calling `thirdus_status`. The plugin has not been installed or invoked from Work in the M1 evidence; the UI installation and Work acceptance checks remain outstanding.
-
-The stdio MCP entry point can also be started directly for local troubleshooting:
+## Check status
 
 ```powershell
-.\.venv\Scripts\python.exe -m imperium_thirdus.cli mcp-stdio
+& .\.venv\Scripts\imperium-thirdus.exe status
 ```
 
-It uses the same native subscription authentication. A connected MCP client initializes the server and calls `thirdus_status`; starting the process by itself does not prove Work integration.
+Status verifies subscription authentication and reads the saved objective and execution records. It intentionally skips recovery and pending dispatch replay, so status checks cannot launch an investigation. Use `imperium-thirdus --help` and `imperium-thirdus <command> --help` to see the full CLI.
 
 ## Objective workflow
 
-1. Call `thirdus_status` and confirm the local subscription-authenticated controller is available.
-2. Call `thirdus_list_capabilities` with the exact workspace path to discover installed skills.
-3. Call `thirdus_commission` with the original objective, concrete requirements, workspace, and an optional exact discovered capability ID. Save the returned objective and execution IDs.
-4. Use `thirdus_get_objective`, `thirdus_get_evidence`, `thirdus_message_execution`, or `thirdus_interrupt_execution` to inspect and control a selected execution. These operations do not address other objectives.
-5. Use `thirdus_resume_execution` to continue an interrupted or recoverable execution with new instructions. It does not blindly replay the original prompt.
-6. Call `thirdus_approve_contract` only after the Emperor approves the frozen requirements. Automatic Inquisition routes require this approval.
+1. Read `status` to confirm the existing subscription runtime is available.
+2. Use `list-capabilities <workspace>` to discover native skills when a capability is requested or needed.
+3. Run `commission` only when persistent execution is requested. Preserve the original request and stated requirements; save the returned objective and execution IDs.
+4. Inspect work using `list-objectives`, `get-objective`, and `get-evidence`. Use the targeted message, decision, interrupt, and resume commands only when requested.
+5. Approve a frozen contract only with the Emperor's explicit approval. Eligible automatic Inquisition routes also require contract approval.
 
-The MCP tool descriptions and the bundled skill in `plugins/imperium-thirdus/skills/imperium-thirdus/SKILL.md` give the full parameter and decision rules. `docs/OPERATIONS.md` explains state transitions, recovery, review dispatch, and retention.
+The full operating rules are in [the Imperium Thirdus skill](skills/imperium-thirdus/SKILL.md). [Operations](docs/OPERATIONS.md) describes state, recovery, review dispatch, and retention.
 
 ## State and evidence
 
-By default, SQLite state is stored at `%LOCALAPPDATA%\ImperiumThirdus\state.sqlite3`. Set `IMPERIUM_THIRDUS_EVENT_RULES` to select a route file; otherwise the packaged `src/imperium_thirdus/event_routes.json` is used. SDK notifications and recovered App Server items are retained with attribution and integrity hashes. The live M1 evidence is in `docs/evidence/`.
+By default, SQLite state is stored at `%LOCALAPPDATA%\ImperiumThirdus\state.sqlite3`. Set `IMPERIUM_THIRDUS_EVENT_RULES` to select a route file; otherwise the packaged `src/imperium_thirdus/event_routes.json` is used. SDK notifications and recovered App Server items retain attribution and integrity hashes. The persisted state and evidence belong to the user and are not included in the source repository.
 
 `completed` means the Codex turn ended with a completed runtime status. It does not certify that the model met every objective requirement or that an independent review passed. Inspect the execution result, evidence, and any review receipt before reporting acceptance.
 
 ## Tests
 
-Run the deterministic offline suite from the repository root:
+Run the offline regression suite from the repository root:
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-The tests cover persistence and recovery decisions, concurrent execution isolation, event idempotency, contract gating, evidence integrity and cleanup, thread history pagination, MCP tool registration, and local plugin packaging. They do not substitute for the live Work tests listed as partial in `docs/M1_ACCEPTANCE.md`.
+The suite covers persistence, recovery decisions, execution isolation, event idempotency, contract gating, evidence integrity and cleanup, thread history pagination, and CLI/skill packaging. It uses temporary state and fake runtimes; it does not invoke controller commissioning or start a native Codex execution.
 
 ## Project notes
 
 - [Architecture](docs/ARCHITECTURE.md)
 - [Operations](docs/OPERATIONS.md)
-- [M1 acceptance report](docs/M1_ACCEPTANCE.md)
 - [Manifesto](MANIFESTO.md)
-
-M1 is not fully accepted: the Work plugin has not been installed or exercised in the desktop UI, and runtime provisioning errors blocked the live skills before their workspace tools could run. See the acceptance report for exact evidence and remaining checks.

@@ -4,12 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "imperium-thirdus"
-version = "0.1.1"
+version = "0.2.0"
 description = "Persistent, deterministic orchestration for native Codex skill executions."
 requires-python = ">=3.10"
 dependencies = [
   "openai-codex==0.172.0",
-  "mcp==2.3.0",
 ]
 
 [project.scripts]

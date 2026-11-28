@@ -67,14 +67,14 @@ class ThirdusController:
         return self.auth
 
     async def stop(self, timeout: float = 8.0) -> None:
-        # Closing a Work conversation detaches the local observer; it is not an
+        # Closing the local controller process detaches its observer; it is not an
         # execution cancellation request. Runtime turns are reconciled at next start.
         for execution in self.store.active_executions():
             if execution.thread_id and execution.turn_id:
                 self._record_controller_event(execution.id, "execution.controller_detaching", {
                     "thread_id": execution.thread_id,
                     "turn_id": execution.turn_id,
-                    "reason": "MCP connection is closing; the native Codex turn was not interrupted.",
+                    "reason": "CLI process is closing; the native Codex turn was not interrupted.",
                 })
         pending = list(self._tasks.values())
         if pending:

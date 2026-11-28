@@ -1,4 +1,4 @@
-"""Small domain contracts shared by persistence, runtime, dispatch, and MCP."""
+"""Small domain contracts shared by persistence, runtime, and dispatch."""
 
 from __future__ import annotations
 

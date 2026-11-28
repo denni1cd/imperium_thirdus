@@ -1,19 +1,196 @@
-"""Command-line entry point for the local MCP server."""
+"""Command-line interface for the local Imperium Thirdus controller."""
 
 from __future__ import annotations
 
 import argparse
+import asyncio
+import json
+import os
 from pathlib import Path
+from typing import Any
 
-from .mcp_server import create_server, default_data_dir
+from .capabilities import CapabilityRegistry
+from .codex_runtime import CodexRuntime
+from .controller import ThirdusController
+from .store import StateStore
+
+
+def default_data_dir() -> Path:
+    base = os.environ.get("LOCALAPPDATA")
+    return Path(base) / "ImperiumThirdus" if base else Path.home() / ".imperium-thirdus"
+
+
+def _load_event_rules() -> list[dict[str, Any]]:
+    configured = os.environ.get("IMPERIUM_THIRDUS_EVENT_RULES")
+    path = Path(configured) if configured else Path(__file__).with_name("event_routes.json")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("rules"), list):
+        raise ValueError(f"Event routes file must contain a rules array: {path}")
+    return data["rules"]
+
+
+def _controller(data_dir: Path) -> ThirdusController:
+    store = StateStore(data_dir / "state.sqlite3")
+    runtime = CodexRuntime()
+    return ThirdusController(
+        store, runtime, CapabilityRegistry(runtime), event_rules=_load_event_rules()
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="imperium-thirdus",
+        description="Read and manage persistent Imperium Thirdus objectives.",
+    )
+    parser.add_argument("--data-dir", type=Path, default=default_data_dir())
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    commands.add_parser("status", help="Authenticate and report persisted controller status.")
+
+    capabilities = commands.add_parser("list-capabilities", help="Discover native skills in a workspace.")
+    capabilities.add_argument("workspace", type=Path)
+
+    objectives = commands.add_parser("list-objectives", help="List persisted objectives.")
+    objectives.add_argument("--status")
+
+    objective = commands.add_parser("get-objective", help="Inspect one objective and its executions.")
+    objective.add_argument("objective_id")
+
+    commission = commands.add_parser("commission", help="Create an objective and run it in a native Codex thread.")
+    commission.add_argument("--original-request", required=True)
+    commission.add_argument("--requirement", action="append", default=[])
+    commission.add_argument("--workspace", type=Path, required=True)
+    commission.add_argument("--capability-id")
+    commission.add_argument("--strategy")
+    commission.add_argument("--investigate-on-completion", action="store_true")
+    commission.add_argument("--contract-id")
+
+    approve = commands.add_parser("approve-contract", help="Approve an objective's frozen contract.")
+    approve.add_argument("objective_id")
+
+    message = commands.add_parser("message-execution", help="Send a message to one active execution.")
+    message.add_argument("execution_id")
+    message.add_argument("text")
+    message.add_argument("--decision", action="store_true")
+
+    decision = commands.add_parser("resolve-decision", help="Resolve a recorded objective decision.")
+    decision.add_argument("decision_id")
+    decision.add_argument("resolution")
+
+    interrupt = commands.add_parser("interrupt-execution", help="Interrupt one selected execution.")
+    interrupt.add_argument("execution_id")
+
+    resume = commands.add_parser("resume-execution", help="Continue a recoverable execution with new instructions.")
+    resume.add_argument("execution_id")
+    resume.add_argument("continuation")
+
+    evidence = commands.add_parser("get-evidence", help="Read paginated evidence for one execution.")
+    evidence.add_argument("execution_id")
+    evidence.add_argument("--after-id", type=int, default=0)
+    evidence.add_argument("--limit", type=int, default=100)
+
+    replay = commands.add_parser("replay-dispatches", help="Replay eligible idempotent event dispatches.")
+    replay.add_argument("objective_id", nargs="?")
+
+    purge = commands.add_parser("purge-obsolete", help="Purge only safe, obsolete terminal objectives.")
+    purge.add_argument("older_than_utc")
+    return parser
+
+
+def _print_json(value: Any) -> None:
+    print(json.dumps(value, ensure_ascii=False, indent=2, default=str))
+
+
+async def _status(controller: ThirdusController) -> dict[str, Any]:
+    # Status must not run startup recovery or replay pending dispatches: either can
+    # write history or start an eligible Inquisition execution.
+    auth = await controller.runtime.start()
+    controller.auth = auth
+    try:
+        return {
+            "auth": auth,
+            "database": str(controller.store.database),
+            "objectives": await controller.list_objectives(),
+            "active_executions": [
+                {"id": item.id, "objective_id": item.objective_id, "status": item.status.value}
+                for item in controller.store.active_executions()
+            ],
+        }
+    finally:
+        await controller.runtime.close()
+
+
+async def _run(args: argparse.Namespace) -> None:
+    controller = _controller(args.data_dir.expanduser().resolve())
+    if args.command == "status":
+        _print_json(await _status(controller))
+        return
+
+    if args.command == "list-capabilities":
+        await controller.runtime.start()
+        try:
+            _print_json(await controller.list_capabilities(args.workspace))
+        finally:
+            await controller.runtime.close()
+        return
+
+    if args.command == "list-objectives":
+        _print_json(await controller.list_objectives(args.status))
+        return
+    if args.command == "get-objective":
+        _print_json(await controller.get_objective(args.objective_id))
+        return
+    if args.command == "get-evidence":
+        _print_json(await controller.get_evidence(args.execution_id, after_id=args.after_id, limit=args.limit))
+        return
+
+    await controller.start()
+    try:
+        if args.command == "commission":
+            receipt = await controller.commission(
+                args.original_request,
+                args.requirement,
+                args.workspace,
+                args.capability_id,
+                args.strategy,
+                investigate_on_completion=args.investigate_on_completion,
+                contract_id=args.contract_id,
+            )
+            task = controller._tasks.get(receipt["execution_id"])
+            if task is not None:
+                await task
+            _print_json({**receipt, "objective": await controller.get_objective(receipt["objective_id"])})
+        elif args.command == "approve-contract":
+            _print_json(await controller.approve_objective(args.objective_id))
+        elif args.command == "message-execution":
+            _print_json(await controller.message(args.execution_id, args.text, decision=args.decision))
+        elif args.command == "resolve-decision":
+            _print_json(await controller.resolve_decision(args.decision_id, args.resolution))
+        elif args.command == "interrupt-execution":
+            _print_json(await controller.interrupt(args.execution_id))
+        elif args.command == "resume-execution":
+            result = await controller.resume(args.execution_id, args.continuation)
+            task = controller._tasks.get(args.execution_id)
+            if task is not None:
+                await task
+            _print_json(result)
+        elif args.command == "replay-dispatches":
+            outcomes = await controller.replay_pending_dispatches(args.objective_id)
+            tasks = list(controller._tasks.values())
+            if tasks:
+                await asyncio.gather(*tasks)
+            _print_json(outcomes)
+        elif args.command == "purge-obsolete":
+            _print_json(await controller.purge(args.older_than_utc))
+        else:
+            raise ValueError(f"Unsupported command: {args.command}")
+    finally:
+        await controller.stop()
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(prog="imperium-thirdus")
-    parser.add_argument("command", choices=["mcp-stdio"])
-    parser.add_argument("--data-dir", type=Path, default=default_data_dir())
-    args = parser.parse_args()
-    create_server(args.data_dir).run(transport="stdio")
+    args = build_parser().parse_args()
+    asyncio.run(_run(args))
 
 
 if __name__ == "__main__":
