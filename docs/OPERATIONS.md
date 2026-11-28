@@ -1,6 +1,6 @@
 # Operations
 
-The `imperium-thirdus` CLI is the supported interface. Run it from PowerShell with `& .\.venv\Scripts\imperium-thirdus.exe <command>` at the repository root. The conventional skill in `skills/imperium-thirdus/SKILL.md` contains the user-facing decision rules.
+The `imperium-thirdus` CLI is the supported interface. Resolve it from the installed user `PATH` in PowerShell with `$thirdus = (Get-Command imperium-thirdus -ErrorAction Stop).Source`, then run `& $thirdus <command>`. The conventional skill in `skills/imperium-thirdus/SKILL.md` uses the same discovery path and contains the user-facing decision rules.
 
 ## Status and discovery
 
@@ -19,7 +19,7 @@ Commission only when persistent execution is requested:
   --workspace "<existing directory>"
 ```
 
-Repeat `--requirement` for each concrete acceptance check. Optional arguments are `--capability-id`, `--strategy`, `--investigate-on-completion`, and `--contract-id`. Requirements are frozen at commission and are not approved automatically. The Emperor must explicitly approve the contract before an eligible Inquisition review can dispatch. The CLI waits for its native execution and returns objective and execution IDs with persisted details.
+Repeat `--requirement` for each concrete acceptance check. Optional arguments are `--capability-id`, `--strategy`, and `--investigate-on-completion`. Requirements are persisted as part of Thirdus's objective record but are not an Inquisition contract. After commissioning, the Emperor may explicitly run `authorize-investigation <objective_id>` to enable event-driven Inquisition review or recovery. The CLI waits for its native execution and returns objective and execution IDs with persisted details.
 
 Use `list-objectives` and `get-objective <objective_id>` to inspect persisted status, results, artifacts, decisions, executions, and dispatches. `running`, `completed`, `failed`, `interrupted`, and `recoverable` describe controller/runtime lifecycle. A `completed` execution means the Codex turn ended. Read its result and evidence to learn whether the requested work succeeded.
 
@@ -30,7 +30,8 @@ Use `list-objectives` and `get-objective <objective_id>` to inspect persisted st
 - `interrupt-execution <execution_id>` interrupts only the selected execution.
 - `resume-execution <execution_id> <continuation>` continues an interrupted or recoverable execution with new instructions. It does not repeat the original prompt. If Codex still reports the prior turn active, the controller refuses to start another turn.
 - `get-evidence <execution_id> [--after-id <id>] [--limit <n>]` pages through attributed, integrity-checked SDK events and recovered items. Page size is bounded by 1,000.
-- `replay-dispatches [objective_id]` may retry eligible pending routes after contract approval or recovery; duplicate claims are ignored.
+- `authorize-investigation <objective_id>` records explicit permission for the configured event routes. It does not authorize code changes or adoption.
+- `replay-dispatches [objective_id]` may retry eligible pending routes after authorization or recovery; duplicate claims are ignored.
 
 On normal controller startup, Thirdus checks persisted Codex threads and turns, paginates available history, enumerates child threads, and reconciles state before any continuation. Review coverage and warnings. Do not treat recovered runtime status as proof that an interrupted operation completed successfully. Forced termination may lose local observation until a later controller operation reconciles the saved thread.
 
@@ -38,10 +39,10 @@ On normal controller startup, Thirdus checks persisted Codex threads and turns, 
 
 The default route file supports:
 
-- A completed root objective with `investigate_on_completion=true` and an approved contract: `MAJOR_MILESTONE`.
-- A failed root objective under the same settings: `TERMINAL_FAILURE`.
+- A completed root objective with `investigate_on_completion=true` and explicit authorization: an Inquisition `review` assignment.
+- A failed root objective under the same settings: an Inquisition `recovery` assignment.
 
-Investigation executions are not recursively reviewed by the same root-objective routes. Dispatch claims are unique by source event and route. A fresh reviewer thread receives its own skill invocation and package path, not the commissioner conversation history.
+Investigation executions are not recursively reviewed by the same root-objective routes. Dispatch claims are unique by source event and assignment type. A fresh Inquisition thread receives the installed skill and a plain-language assignment pointing to Thirdus's own complete available evidence bundle, not the commissioner conversation history. Automatic dispatch authority covers reading, inspection, safe reproduction, focused checks, and recording findings; source changes and adoption remain separately authorized decisions.
 
 ## Retention
 

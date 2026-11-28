@@ -19,6 +19,15 @@ py -3.10 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e .
 New-Item -ItemType Directory -Force "$env:USERPROFILE\.codex\skills\imperium-thirdus" | Out-Null
 Copy-Item .\skills\imperium-thirdus\SKILL.md "$env:USERPROFILE\.codex\skills\imperium-thirdus\SKILL.md" -Force
+$scriptDirectory = (Resolve-Path .\.venv\Scripts).Path
+$userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+$pathEntries = @($userPath -split ';' | Where-Object { $_ })
+if ($pathEntries -notcontains $scriptDirectory) {
+    $pathEntries += $scriptDirectory
+    [Environment]::SetEnvironmentVariable('Path', ($pathEntries -join ';'), 'User')
+}
+$env:Path = "$scriptDirectory;$env:Path"
+Get-Command imperium-thirdus -ErrorAction Stop
 ```
 
 The controller requires `openai-codex==0.172.0`. It has no MCP dependency or plugin registration.
@@ -26,7 +35,8 @@ The controller requires `openai-codex==0.172.0`. It has no MCP dependency or plu
 ## Check status
 
 ```powershell
-& .\.venv\Scripts\imperium-thirdus.exe status
+$thirdus = (Get-Command imperium-thirdus -ErrorAction Stop).Source
+& $thirdus status
 ```
 
 Status verifies subscription authentication and reads the saved objective and execution records. It intentionally skips recovery and pending dispatch replay, so status checks cannot launch an investigation. Use `imperium-thirdus --help` and `imperium-thirdus <command> --help` to see the full CLI.
@@ -37,13 +47,15 @@ Status verifies subscription authentication and reads the saved objective and ex
 2. Use `list-capabilities <workspace>` to discover native skills when a capability is requested or needed.
 3. Run `commission` only when persistent execution is requested. Preserve the original request and stated requirements; save the returned objective and execution IDs.
 4. Inspect work using `list-objectives`, `get-objective`, and `get-evidence`. Use the targeted message, decision, interrupt, and resume commands only when requested.
-5. Approve a frozen contract only with the Emperor's explicit approval. Eligible automatic Inquisition routes also require contract approval.
+5. If the Emperor explicitly authorizes event-driven Inquisition review or recovery, run `authorize-investigation <objective_id>`. This permission is persisted as a Thirdus decision and does not authorize source changes or adoption.
 
 The full operating rules are in [the Imperium Thirdus skill](skills/imperium-thirdus/SKILL.md). [Operations](docs/OPERATIONS.md) describes state, recovery, review dispatch, and retention.
 
 ## State and evidence
 
 By default, SQLite state is stored at `%LOCALAPPDATA%\ImperiumThirdus\state.sqlite3`. Set `IMPERIUM_THIRDUS_EVENT_RULES` to select a route file; otherwise the packaged `src/imperium_thirdus/event_routes.json` is used. SDK notifications and recovered App Server items retain attribution and integrity hashes. The persisted state and evidence belong to the user and are not included in the source repository.
+
+On Windows, Thirdus asks the SDK-launched Codex app server to prefer the native MXC sandbox when the device supports it. The execution still uses `workspace-write` and automatic review. Thirdus does not change the user's Codex configuration; unsupported devices follow the existing Windows sandbox selection.
 
 `completed` means the Codex turn ended with a completed runtime status. It does not certify that the model met every objective requirement or that an independent review passed. Inspect the execution result, evidence, and any review receipt before reporting acceptance.
 
@@ -55,7 +67,7 @@ Run the offline regression suite from the repository root:
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-The suite covers persistence, recovery decisions, execution isolation, event idempotency, contract gating, evidence integrity and cleanup, thread history pagination, and CLI/skill packaging. It uses temporary state and fake runtimes; it does not invoke controller commissioning or start a native Codex execution.
+The suite covers persistence, recovery decisions, execution isolation, event idempotency, explicit investigation authorization, legacy-state migration, terminal-event atomicity, evidence integrity, thread history pagination, runtime sandbox configuration, and CLI/skill packaging. It uses temporary state and fake runtimes; it does not commission objectives or start a native Codex execution.
 
 ## Project notes
 

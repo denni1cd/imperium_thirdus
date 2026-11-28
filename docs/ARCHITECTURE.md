@@ -11,7 +11,7 @@ flowchart LR
     C -->|separate persistent thread| X
     X --> A[Selected installed Codex skill]
     C -->|policy route + fresh assignment| I[Adeptus Inquisition]
-    I -->|inspect evidence package| D
+    I -->|inspect Thirdus evidence bundle| D
 ```
 
 ## Boundaries
@@ -21,12 +21,12 @@ flowchart LR
 - **Controller:** commissions durable objectives, creates independent Codex threads, captures events, targets interactions by execution ID, recovers persisted turns, and dispatches eligible terminal events.
 - **Capability registry:** queries the native runtime for capabilities available in the assigned workspace. Engine behavior is selected from discovered metadata and policy data rather than a hardcoded founding-skill branch.
 - **Codex runtime:** uses the official Python SDK for turns and a narrow App Server bridge for operations not exposed by the SDK, including complete paginated history, child-thread enumeration, and recovery.
-- **SQLite store:** persists objectives, frozen contract state, execution relationships, event payloads with hashes, decisions, artifacts, and idempotent dispatch claims.
+- **SQLite store:** persists objectives, explicit investigation authorization decisions, execution relationships, event payloads with hashes, artifacts, and idempotent dispatch claims.
 - **Event route data:** `src/imperium_thirdus/event_routes.json` maps eligible terminal events to Inquisition. The controller claims dispatches transactionally; replaying the same source event cannot create a second review.
 
 ## Context and evidence
 
-An investigation gets a new Codex thread and a fresh assignment containing its trigger and event-package path. The controller does not pass a commissioner transcript or a preferred verdict. The package contains the approved objective contract, source branch and commit, installed Inquisition baseline, actual artifact references, and the complete captured source evidence bundle. Inquisition is asked to inspect evidence directly; summaries do not replace records.
+An investigation gets a new Codex thread and a fresh plain-language assignment containing its assignment type, source event and execution IDs, explicit Thirdus authorization decision, and the path to the Thirdus evidence bundle. The controller does not pass a commissioner transcript or a preferred verdict. The bundle contains the source objective, execution, captured events, coverage, and actual artifact references. Inquisition v1.0.0 is instruction-led and has no required event package, event ledger, or installation manifest. Inquisition is asked to inspect evidence directly; summaries do not replace records.
 
 The evidence envelope is bounded by what the SDK and App Server expose. Thirdus captures all notifications yielded by the SDK stream and uses App Server history pagination and child enumeration during recovery. It records explicit coverage and warnings. It cannot claim evidence the runtime did not expose, nor guarantee that a reviewer successfully read the package when its own tools fail.
 
@@ -38,7 +38,7 @@ The `status` command is deliberately read-only apart from native authentication:
 
 `completed` is a runtime-turn status, not an acceptance judgment. Objective status follows execution lifecycle. The model result and any independent review are separate evidence and must be considered when evaluating requirements.
 
-Inquisition routes require an eligible event, an objective-level review setting, an explicitly approved contract, and a successful idempotent dispatch claim. Cleanup protects active work, pending or ambiguous dispatches, outstanding decisions, and managed artifacts that fail workspace or hash checks.
+Inquisition routes require an eligible event, the objective's event-investigation opt-in, an explicit `authorize-investigation` decision, and a successful idempotent dispatch claim. Automatic assignments permit reading, inspection, safe reproduction, focused checks, and recording findings; they do not authorize source changes or adoption. Thirdus owns operational evaluation and adoption. Cleanup protects active work, pending or ambiguous dispatches, outstanding decisions, and managed artifacts that fail workspace or hash checks.
 
 ## Authentication
 

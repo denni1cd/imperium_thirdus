@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -12,9 +13,13 @@ import unittest
 
 from imperium_thirdus.context import (
     build_investigation_assignment,
-    compute_installed_skill_digest,
 )
-from imperium_thirdus.codex_runtime import CodexRuntime, RuntimeThread, RuntimeTurn
+from imperium_thirdus.codex_runtime import (
+    CodexRuntime,
+    RuntimeThread,
+    RuntimeTurn,
+    _codex_config_for_platform,
+)
 from imperium_thirdus.controller import ThirdusController
 from imperium_thirdus.domain import Capability, ExecutionStatus, ObjectiveStatus
 from imperium_thirdus.event_dispatch import EventDispatcher
@@ -132,16 +137,72 @@ class ThirdusStoreTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "integrity mismatch"):
             self.store.list_events(execution.id)
 
-    def test_contract_requires_criteria_and_records_approval(self) -> None:
-        empty = self.store.create_objective("request", [], str(self.root))
-        with self.assertRaisesRegex(ValueError, "at least one requirement"):
-            self.store.approve_contract(empty.id)
-        objective = self.store.create_objective("request", ["build it"], str(self.root))
-        approval = self.store.approve_contract(objective.id)
+    def test_event_investigation_requires_opt_in_and_records_explicit_authorization(self) -> None:
+        objective = self.store.create_objective("request", [], str(self.root))
+        with self.assertRaisesRegex(ValueError, "opt in"):
+            self.store.authorize_investigation(objective.id)
+        objective = self.store.create_objective(
+            "request", [], str(self.root), investigate_on_completion=True
+        )
+        approval = self.store.authorize_investigation(objective.id)
         stored = self.store.get_objective(objective.id)
-        self.assertTrue(stored.contract_approved)
-        self.assertEqual(stored.contract_id, approval["contract_id"])
+        self.assertTrue(stored.investigation_authorized)
+        self.assertEqual(stored.investigation_authorization_id, approval["authorization_id"])
+        self.assertEqual(stored.decisions[0]["id"], approval["authorization_id"])
         self.assertIsNotNone(stored.decisions[0]["resolved_at"])
+
+    def test_legacy_objective_contract_approval_migrates_to_authorization(self) -> None:
+        database = self.root / "legacy-v1.sqlite3"
+        with sqlite3.connect(database) as db:
+            db.executescript(
+                """CREATE TABLE objectives (
+                       id TEXT PRIMARY KEY,
+                       original_request TEXT NOT NULL,
+                       requirements_json TEXT NOT NULL,
+                       workspace TEXT NOT NULL,
+                       status TEXT NOT NULL,
+                       investigate_on_completion INTEGER NOT NULL DEFAULT 0,
+                       contract_id TEXT,
+                       contract_approved INTEGER NOT NULL DEFAULT 0,
+                       result TEXT,
+                       created_at TEXT NOT NULL,
+                       updated_at TEXT NOT NULL
+                   );
+                   CREATE TABLE decisions (
+                       id TEXT PRIMARY KEY,
+                       objective_id TEXT NOT NULL REFERENCES objectives(id) ON DELETE CASCADE,
+                       execution_id TEXT,
+                       text TEXT NOT NULL,
+                       created_at TEXT NOT NULL,
+                       resolved_at TEXT,
+                       resolution TEXT
+                   );
+                   PRAGMA user_version=1;"""
+            )
+            db.execute(
+                """INSERT INTO objectives VALUES
+                   ('obj-legacy', 'request', '[]', ?, 'active', 1,
+                    'contract-legacy', 1, NULL, '2026-01-01', '2026-01-01')""",
+                (str(self.root),),
+            )
+            db.execute(
+                """INSERT INTO decisions VALUES
+                   ('dec-legacy', 'obj-legacy', NULL, 'Approve contract contract-legacy',
+                    '2026-01-01', '2026-01-01', 'Explicit approval received')"""
+            )
+
+        migrated = StateStore(database)
+        objective = migrated.get_objective("obj-legacy")
+        with migrated._connect() as db:
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(objectives)")}
+            schema_version = db.execute("PRAGMA user_version").fetchone()[0]
+
+        self.assertTrue(objective.investigation_authorized)
+        self.assertEqual(objective.investigation_authorization_id, "dec-legacy")
+        self.assertIn("investigation_authorized", columns)
+        self.assertNotIn("contract_id", columns)
+        self.assertNotIn("contract_approved", columns)
+        self.assertEqual(schema_version, 2)
 
     def test_related_status_updates_roll_back_as_one_transaction(self) -> None:
         objective = self.store.create_objective("request", ["criterion"], str(self.root))
@@ -157,6 +218,37 @@ class ThirdusStoreTests(unittest.TestCase):
 
         self.assertEqual(self.store.get_execution(execution.id).status, ExecutionStatus.QUEUED)
         self.assertEqual(self.store.get_objective(objective.id).status, ObjectiveStatus.ACTIVE)
+
+    def test_terminal_status_and_event_roll_back_together_when_receipt_insert_fails(self) -> None:
+        objective = self.store.create_objective("request", ["criterion"], str(self.root))
+        execution = self.store.create_execution(objective.id, str(self.root), None)
+        with self.store._connect() as db:
+            db.execute(
+                """CREATE TRIGGER reject_terminal_receipt BEFORE INSERT ON events
+                   WHEN NEW.method='execution.terminal'
+                   BEGIN SELECT RAISE(ABORT, 'forced terminal receipt failure'); END"""
+            )
+
+        with self.assertRaisesRegex(Exception, "forced terminal receipt failure"):
+            self.store.set_execution_status_with_event(
+                execution.id,
+                ExecutionStatus.COMPLETED,
+                {
+                    "execution_id": execution.id,
+                    "event_key": f"terminal:{execution.id}:turn-1",
+                    "thread_id": "thread-1",
+                    "turn_id": "turn-1",
+                    "sequence": 0,
+                    "method": "execution.terminal",
+                    "source": "controller_receipt",
+                    "payload": {"status": "completed"},
+                },
+                result="done",
+            )
+
+        self.assertEqual(self.store.get_execution(execution.id).status, ExecutionStatus.QUEUED)
+        self.assertEqual(self.store.get_execution(execution.id).result, None)
+        self.assertEqual(self.store.list_events(execution.id), [])
 
     def test_process_liveness_probe_does_not_terminate_another_process(self) -> None:
         process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
@@ -361,9 +453,9 @@ class ThirdusStoreTests(unittest.TestCase):
             "source": "controller_receipt",
             "payload": {"status": "completed"},
         })
-        key = "event-terminal:adeptus-inquisition:MAJOR_MILESTONE"
+        key = "event-terminal:adeptus-inquisition:review"
         self.store.claim_dispatch(
-            key, event.id, "adeptus-inquisition", source_execution_id=source.id, trigger="MAJOR_MILESTONE"
+            key, event.id, "adeptus-inquisition", source_execution_id=source.id, trigger="review"
         )
         self.store.set_dispatch(key, "ambiguous")
 
@@ -372,6 +464,20 @@ class ThirdusStoreTests(unittest.TestCase):
         result = self.store.purge_obsolete("2020-01-01T00:00:00+00:00")
         self.assertEqual(result["objectives"], 0)
         self.assertEqual(result["retained_active_or_pending"], 3)
+
+
+class CodexRuntimeConfigTests(unittest.TestCase):
+    def test_windows_sdk_prefers_mxc_without_changing_workspace_write_or_review(self) -> None:
+        config = _codex_config_for_platform("nt")
+        runtime = CodexRuntime()
+
+        self.assertEqual(config.config_overrides, ("features.prefer_mxc=true",))
+        self.assertEqual(runtime.sandbox.value, "workspace-write")
+        self.assertEqual(runtime.approval_mode.value, "auto_review")
+
+    def test_non_windows_sdk_keeps_default_sandbox_selection(self) -> None:
+        config = _codex_config_for_platform("posix")
+        self.assertEqual(config.config_overrides, ())
 
 
 class IsolationAndDispatchTests(unittest.IsolatedAsyncioTestCase):
@@ -919,8 +1025,8 @@ class IsolationAndDispatchTests(unittest.IsolatedAsyncioTestCase):
     async def test_dispatch_is_idempotent_and_source_kind_is_policy_data(self) -> None:
         objective = self.store.create_objective(
             "original objective", ["criterion"], str(self.workspace), investigate_on_completion=True,
-            contract_id="contract-1", contract_approved=True,
         )
+        self.store.authorize_investigation(objective.id)
         source = self.store.create_execution(objective.id, str(self.workspace), None)
         event = self.store.append_event({
             "execution_id": source.id,
@@ -936,15 +1042,13 @@ class IsolationAndDispatchTests(unittest.IsolatedAsyncioTestCase):
             "event_type": "execution.completed",
             "source_kind": "objective",
             "capability_id": "reviewer",
-            "trigger": "MAJOR_MILESTONE",
+            "assignment_type": "review",
             "condition": "objective.investigate_on_completion",
-            "requires_approved_contract": True,
-            "package_builder": "fixture",
+            "requires_explicit_authorization": True,
             "assignment_builder": "fixture",
         }]
         dispatcher = EventDispatcher(
             self.store, registry, executor, routes,
-            package_builders={"fixture": lambda **_: {}},
             assignment_builders={"fixture": lambda *_: "review"},
         )
         first = await dispatcher.dispatch(event, "execution.completed", source.id)
@@ -969,8 +1073,9 @@ class IsolationAndDispatchTests(unittest.IsolatedAsyncioTestCase):
     async def test_blocked_dispatch_retries_after_capability_resolution_recovers(self) -> None:
         objective = self.store.create_objective(
             "original objective", ["criterion"], str(self.workspace),
-            investigate_on_completion=True, contract_approved=True,
+            investigate_on_completion=True,
         )
+        self.store.authorize_investigation(objective.id)
         source = self.store.create_execution(objective.id, str(self.workspace), None)
         event = self.store.append_event({
             "execution_id": source.id,
@@ -1001,9 +1106,9 @@ class IsolationAndDispatchTests(unittest.IsolatedAsyncioTestCase):
             self.store,
             FailOnceRegistry(),
             StartingExecutor(),
-            [{"event_type": "execution.completed", "capability_id": "reviewer", "trigger": "RETRY",
-              "package_builder": "fixture", "assignment_builder": "fixture"}],
-            package_builders={"fixture": lambda **_: {}},
+            [{"event_type": "execution.completed", "capability_id": "reviewer",
+              "assignment_type": "review", "requires_explicit_authorization": True,
+              "assignment_builder": "fixture"}],
             assignment_builders={"fixture": lambda *_: "review"},
         )
 
@@ -1021,8 +1126,9 @@ class IsolationAndDispatchTests(unittest.IsolatedAsyncioTestCase):
     async def test_failed_dispatch_preparation_reuses_target_without_orphaning_queue(self) -> None:
         objective = self.store.create_objective(
             "original objective", ["criterion"], str(self.workspace),
-            investigate_on_completion=True, contract_approved=True,
+            investigate_on_completion=True,
         )
+        self.store.authorize_investigation(objective.id)
         source = self.store.create_execution(objective.id, str(self.workspace), None)
         event = self.store.append_event({
             "execution_id": source.id,
@@ -1049,9 +1155,9 @@ class IsolationAndDispatchTests(unittest.IsolatedAsyncioTestCase):
             self.store,
             FakeRegistry(capability),
             FailOnceExecutor(),
-            [{"event_type": "execution.completed", "capability_id": "reviewer", "trigger": "RETRY",
-              "package_builder": "fixture", "assignment_builder": "fixture"}],
-            package_builders={"fixture": lambda **_: {}},
+            [{"event_type": "execution.completed", "capability_id": "reviewer",
+              "assignment_type": "review", "requires_explicit_authorization": True,
+              "assignment_builder": "fixture"}],
             assignment_builders={"fixture": lambda *_: "review"},
         )
 
@@ -1070,26 +1176,109 @@ class IsolationAndDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.get_execution(target_id).status, ExecutionStatus.RUNNING)
         self.assertEqual(len(self.store.list_executions(objective.id)), 2)
 
+    async def test_blocked_dispatch_retries_same_target_after_controller_restart(self) -> None:
+        objective = self.store.create_objective(
+            "original objective", ["criterion"], str(self.workspace),
+            investigate_on_completion=True,
+        )
+        self.store.authorize_investigation(objective.id)
+        source = self.store.create_execution(objective.id, str(self.workspace), None)
+        event = self.store.append_event({
+            "execution_id": source.id,
+            "event_key": "terminal:restart-retry",
+            "method": "execution.terminal",
+            "source": "controller_receipt",
+            "payload": {"status": "completed"},
+        })
+        capability = Capability("reviewer", "C:/skills/reviewer/SKILL.md", "review")
+
+        class FailOnceExecutor:
+            def __init__(self) -> None:
+                self.attempts = 0
+
+            async def start_investigation(self, **kwargs: object) -> None:
+                self.attempts += 1
+                if self.attempts == 1:
+                    raise RuntimeError("preparation failed after target creation")
+                target = kwargs["target_execution"]
+                restarted_store.set_execution_runtime(target.id, "review-thread", "review-turn")
+
+        restarted_store = self.store
+        rule = [{
+            "event_type": "execution.completed",
+            "capability_id": "reviewer",
+            "assignment_type": "review",
+            "requires_explicit_authorization": True,
+            "assignment_builder": "fixture",
+        }]
+        first_dispatcher = EventDispatcher(
+            self.store,
+            FakeRegistry(capability),
+            FailOnceExecutor(),
+            rule,
+            assignment_builders={"fixture": lambda **_: "review"},
+        )
+        first = await first_dispatcher.dispatch(event, "execution.completed", source.id)
+        blocked = self.store.list_dispatches(objective.id)[0]
+        target_id = blocked["target_execution_id"]
+        self.assertEqual(first[0]["status"], "blocked")
+        self.assertIsNotNone(target_id)
+        self.assertEqual(self.store.get_execution(target_id).status, ExecutionStatus.RECOVERABLE)
+
+        restarted_store = StateStore(self.store.database)
+
+        class StartingExecutor:
+            def __init__(self) -> None:
+                self.attempts = 0
+
+            async def start_investigation(self, **kwargs: object) -> None:
+                self.attempts += 1
+                target = kwargs["target_execution"]
+                restarted_store.set_execution_runtime(target.id, "review-thread", "review-turn")
+
+        restarted_executor = StartingExecutor()
+        restarted_dispatcher = EventDispatcher(
+            restarted_store,
+            FakeRegistry(capability),
+            restarted_executor,
+            rule,
+            assignment_builders={"fixture": lambda **_: "review"},
+        )
+        retry_event = restarted_store.get_event(event.id)
+        second = await restarted_dispatcher.dispatch(retry_event, "execution.completed", source.id)
+
+        dispatch = restarted_store.list_dispatches(objective.id)[0]
+        self.assertEqual(second[0]["status"], "running")
+        self.assertEqual(dispatch["target_execution_id"], target_id)
+        self.assertEqual(restarted_store.get_execution(target_id).status, ExecutionStatus.RUNNING)
+        self.assertEqual(restarted_executor.attempts, 1)
+        self.assertEqual(len(restarted_store.list_executions(objective.id)), 2)
+
     async def test_investigation_assignment_excludes_commissioner_context(self) -> None:
         sentinel = "SYNTHETIC_PREFERRED_VERDICT_FAILURE_7F0A"
-        assignment = build_investigation_assignment("C:/evidence/event.json", "MAJOR_MILESTONE")
+        assignment = build_investigation_assignment(
+            evidence_path="C:/evidence/bundle.json",
+            assignment_type="review",
+            source_event_id=17,
+            source_execution_id="exe-source",
+            authorization_id="dec-explicit",
+        )
         self.assertNotIn(sentinel, assignment)
         self.assertNotIn("commissioner trace", assignment.casefold())
-        self.assertIn("Inspect that evidence directly", assignment)
-        self.assertIn("C:/evidence/event.json", assignment)
+        self.assertIn("Read the installed Adeptus Inquisition skill", assignment)
+        self.assertIn("C:/evidence/bundle.json", assignment)
+        self.assertIn("dec-explicit", assignment)
+        self.assertNotIn("INSTALLATION.json", assignment)
 
-    async def test_installed_skill_digest_checks_every_declared_file(self) -> None:
-        skill = self.root / "skill"
-        skill.mkdir()
-        source = skill / "SKILL.md"
-        source.write_text("review objectively", encoding="utf-8")
-        digest = hashlib.sha256(source.read_bytes()).hexdigest().upper()
-        manifest = {"source_files": [{"path": "SKILL.md", "sha256": digest}]}
-        tree_digest = compute_installed_skill_digest(skill, manifest)
-        self.assertEqual(len(tree_digest), 64)
-        source.write_text("tampered", encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "digest mismatch"):
-            compute_installed_skill_digest(skill, manifest)
+    async def test_investigation_assignment_rejects_missing_authorization(self) -> None:
+        with self.assertRaisesRegex(ValueError, "explicit investigation authorization"):
+            build_investigation_assignment(
+                evidence_path="C:/evidence/bundle.json",
+                assignment_type="recovery",
+                source_event_id=18,
+                source_execution_id="exe-source",
+                authorization_id="",
+            )
 
     async def test_thread_recovery_pages_history_and_includes_child_threads(self) -> None:
         class PagedRuntime(CodexRuntime):
@@ -1139,9 +1328,19 @@ class CliPackageTests(unittest.TestCase):
         names = set(subparsers.choices)
         self.assertEqual(names, {
             "status", "list-capabilities", "list-objectives", "get-objective", "commission",
-            "approve-contract", "message-execution", "resolve-decision", "interrupt-execution",
+            "authorize-investigation", "message-execution", "resolve-decision", "interrupt-execution",
             "resume-execution", "get-evidence", "replay-dispatches", "purge-obsolete",
         })
+
+    def test_install_documentation_and_skill_use_the_same_path_discovery(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        readme = (root / "README.md").read_text(encoding="utf-8")
+        skill = (root / "skills" / "imperium-thirdus" / "SKILL.md").read_text(encoding="utf-8")
+        operations = (root / "docs" / "OPERATIONS.md").read_text(encoding="utf-8")
+        self.assertIn("SetEnvironmentVariable('Path'", readme)
+        self.assertIn("Get-Command imperium-thirdus", readme)
+        self.assertIn("Get-Command imperium-thirdus", skill)
+        self.assertIn("same discovery path", operations)
 
     def test_conventional_skill_is_present_without_plugin_or_mcp_files(self) -> None:
         root = Path(__file__).resolve().parents[1]

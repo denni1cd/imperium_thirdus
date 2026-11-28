@@ -63,10 +63,12 @@ def build_parser() -> argparse.ArgumentParser:
     commission.add_argument("--capability-id")
     commission.add_argument("--strategy")
     commission.add_argument("--investigate-on-completion", action="store_true")
-    commission.add_argument("--contract-id")
 
-    approve = commands.add_parser("approve-contract", help="Approve an objective's frozen contract.")
-    approve.add_argument("objective_id")
+    authorize = commands.add_parser(
+        "authorize-investigation",
+        help="Explicitly authorize event-driven Inquisition review or recovery for an objective.",
+    )
+    authorize.add_argument("objective_id")
 
     message = commands.add_parser("message-execution", help="Send a message to one active execution.")
     message.add_argument("execution_id")
@@ -154,15 +156,14 @@ async def _run(args: argparse.Namespace) -> None:
                 args.capability_id,
                 args.strategy,
                 investigate_on_completion=args.investigate_on_completion,
-                contract_id=args.contract_id,
             )
             task = controller._tasks.get(receipt["execution_id"])
             if task is not None:
                 await task
             await controller.wait_for_local_tasks()
             _print_json({**receipt, "objective": await controller.get_objective(receipt["objective_id"])})
-        elif args.command == "approve-contract":
-            _print_json(await controller.approve_objective(args.objective_id))
+        elif args.command == "authorize-investigation":
+            _print_json(await controller.authorize_objective_investigation(args.objective_id))
         elif args.command == "message-execution":
             _print_json(await controller.message(args.execution_id, args.text, decision=args.decision))
         elif args.command == "resolve-decision":

@@ -12,6 +12,7 @@ from typing import Any, AsyncIterator
 from openai_codex import (
     ApprovalMode,
     AsyncCodex,
+    CodexConfig,
     Sandbox,
     SkillInput,
     TextInput,
@@ -19,6 +20,12 @@ from openai_codex import (
 )
 
 from .domain import Capability
+
+
+def _codex_config_for_platform(platform_name: str) -> CodexConfig:
+    """Prefer Windows' supported native sandbox when this device can provide it."""
+    overrides = ("features.prefer_mxc=true",) if platform_name == "nt" else ()
+    return CodexConfig(config_overrides=overrides)
 
 
 def normalize_status(value: Any) -> str | None:
@@ -70,7 +77,7 @@ class CodexRuntime:
             return await self.auth_snapshot()
         if os.environ.get("OPENAI_API_KEY") or os.environ.get("CODEX_API_KEY"):
             raise RuntimeError("Refusing execution while API-key credentials are configured in this process")
-        codex = AsyncCodex()
+        codex = AsyncCodex(config=_codex_config_for_platform(os.name))
         await codex.__aenter__()
         self._codex = codex
         try:

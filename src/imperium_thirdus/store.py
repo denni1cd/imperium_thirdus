@@ -61,8 +61,8 @@ class StateStore:
                     workspace TEXT NOT NULL,
                     status TEXT NOT NULL,
                     investigate_on_completion INTEGER NOT NULL DEFAULT 0,
-                    contract_id TEXT,
-                    contract_approved INTEGER NOT NULL DEFAULT 0,
+                    investigation_authorized INTEGER NOT NULL DEFAULT 0,
+                    investigation_authorization_id TEXT,
                     result TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
@@ -144,9 +144,39 @@ class StateStore:
                     operation TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
-                PRAGMA user_version = 1;
                 """
             )
+            columns = {
+                row["name"] for row in db.execute("PRAGMA table_info(objectives)").fetchall()
+            }
+            db.execute("BEGIN IMMEDIATE")
+            if "investigation_authorized" not in columns:
+                db.execute(
+                    "ALTER TABLE objectives ADD COLUMN investigation_authorized INTEGER NOT NULL DEFAULT 0"
+                )
+            if "investigation_authorization_id" not in columns:
+                db.execute(
+                    "ALTER TABLE objectives ADD COLUMN investigation_authorization_id TEXT"
+                )
+            if "contract_approved" in columns:
+                # Preserve explicit v1 approval as authorization while removing its
+                # obsolete contract terminology and installation-manifest dependency.
+                db.execute(
+                    "UPDATE objectives SET investigation_authorized=contract_approved"
+                )
+                db.execute(
+                    """UPDATE objectives SET investigation_authorization_id=(
+                           SELECT id FROM decisions
+                           WHERE decisions.objective_id=objectives.id
+                             AND decisions.text LIKE 'Approve contract %'
+                           ORDER BY decisions.created_at DESC, decisions.id DESC LIMIT 1
+                       ) WHERE investigation_authorized=1"""
+                )
+            if "contract_id" in columns:
+                db.execute("ALTER TABLE objectives DROP COLUMN contract_id")
+            if "contract_approved" in columns:
+                db.execute("ALTER TABLE objectives DROP COLUMN contract_approved")
+            db.execute("PRAGMA user_version = 2")
 
     def create_objective(
         self,
@@ -155,8 +185,6 @@ class StateStore:
         workspace: str,
         *,
         investigate_on_completion: bool = False,
-        contract_id: str | None = None,
-        contract_approved: bool = False,
     ) -> Objective:
         now = _now()
         objective_id = f"obj-{uuid.uuid4().hex[:12]}"
@@ -164,11 +192,11 @@ class StateStore:
             db.execute(
                 """INSERT INTO objectives
                    (id, original_request, requirements_json, workspace, status,
-                    investigate_on_completion, contract_id, contract_approved, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    investigate_on_completion, investigation_authorized,
+                    investigation_authorization_id, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)""",
                 (objective_id, original_request, _json(requirements), str(Path(workspace).resolve()),
-                 ObjectiveStatus.ACTIVE.value, int(investigate_on_completion), contract_id,
-                 int(contract_approved), now, now),
+                 ObjectiveStatus.ACTIVE.value, int(investigate_on_completion), now, now),
             )
         return self.get_objective(objective_id)
 
@@ -202,7 +230,6 @@ class StateStore:
         capability_id: str | None,
         *,
         investigate_on_completion: bool = False,
-        contract_id: str | None = None,
     ) -> tuple[Objective, Execution]:
         """Create the objective and its first execution as one durable unit."""
         now = _now()
@@ -213,10 +240,11 @@ class StateStore:
             db.execute(
                 """INSERT INTO objectives
                    (id, original_request, requirements_json, workspace, status,
-                    investigate_on_completion, contract_id, contract_approved, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)""",
+                    investigate_on_completion, investigation_authorized,
+                    investigation_authorization_id, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)""",
                 (objective_id, original_request, _json(requirements), resolved_workspace,
-                 ObjectiveStatus.ACTIVE.value, int(investigate_on_completion), contract_id, now, now),
+                 ObjectiveStatus.ACTIVE.value, int(investigate_on_completion), now, now),
             )
             db.execute(
                 """INSERT INTO executions
@@ -255,42 +283,81 @@ class StateStore:
     ) -> None:
         if (dispatch_key is None) != (dispatch_status is None):
             raise ValueError("dispatch_key and dispatch_status must be supplied together")
+        with self._lock, self._connect() as db:
+            self._set_execution_status_in_transaction(
+                db, execution_id, status, result=result, error=error,
+                dispatch_key=dispatch_key, dispatch_status=dispatch_status,
+            )
+
+    def set_execution_status_with_event(
+        self,
+        execution_id: str,
+        status: ExecutionStatus,
+        event: dict[str, Any],
+        *,
+        result: str | None = None,
+        error: str | None = None,
+        dispatch_key: str | None = None,
+        dispatch_status: str | None = None,
+    ) -> ExecutionEvent:
+        """Persist the state transition and its controller receipt in one SQLite transaction."""
+        if event.get("execution_id") != execution_id:
+            raise ValueError("Terminal event execution_id must match the state transition")
+        if (dispatch_key is None) != (dispatch_status is None):
+            raise ValueError("dispatch_key and dispatch_status must be supplied together")
+        with self._lock, self._connect() as db:
+            self._set_execution_status_in_transaction(
+                db, execution_id, status, result=result, error=error,
+                dispatch_key=dispatch_key, dispatch_status=dispatch_status,
+            )
+            return self._append_event_in_transaction(db, event)
+
+    @staticmethod
+    def _set_execution_status_in_transaction(
+        db: sqlite3.Connection,
+        execution_id: str,
+        status: ExecutionStatus,
+        *,
+        result: str | None,
+        error: str | None,
+        dispatch_key: str | None,
+        dispatch_status: str | None,
+    ) -> None:
         terminal = status in {
             ExecutionStatus.COMPLETED,
             ExecutionStatus.FAILED,
             ExecutionStatus.INTERRUPTED,
         }
-        with self._lock, self._connect() as db:
-            row = db.execute("SELECT objective_id FROM executions WHERE id=?", (execution_id,)).fetchone()
-            if row is None:
-                raise KeyError(f"Unknown execution {execution_id}")
+        row = db.execute("SELECT objective_id FROM executions WHERE id=?", (execution_id,)).fetchone()
+        if row is None:
+            raise KeyError(f"Unknown execution {execution_id}")
+        db.execute(
+            """UPDATE executions SET status=?, result=COALESCE(?, result), error=?,
+               completed_at=CASE WHEN ? THEN COALESCE(completed_at, ?) ELSE completed_at END
+               WHERE id=?""",
+            (status.value, result, error, int(terminal), _now(), execution_id),
+        )
+        db.execute("UPDATE objectives SET updated_at=? WHERE id=?", (_now(), row["objective_id"]))
+        if dispatch_key is not None and dispatch_status is not None:
             db.execute(
-                """UPDATE executions SET status=?, result=COALESCE(?, result), error=?,
-                   completed_at=CASE WHEN ? THEN COALESCE(completed_at, ?) ELSE completed_at END
-                   WHERE id=?""",
-                (status.value, result, error, int(terminal), _now(), execution_id),
+                """UPDATE dispatches SET status=?, target_execution_id=?, error=?, updated_at=?
+                   WHERE dispatch_key=?""",
+                (dispatch_status, execution_id, error, _now(), dispatch_key),
             )
-            db.execute("UPDATE objectives SET updated_at=? WHERE id=?", (_now(), row["objective_id"]))
-            if dispatch_key is not None and dispatch_status is not None:
-                db.execute(
-                    """UPDATE dispatches SET status=?, target_execution_id=?, error=?, updated_at=?
-                       WHERE dispatch_key=?""",
-                    (dispatch_status, execution_id, error, _now(), dispatch_key),
-                )
-            else:
-                dispatch_status_by_execution = {
-                    ExecutionStatus.QUEUED: "queued",
-                    ExecutionStatus.RUNNING: "running",
-                    ExecutionStatus.RECOVERABLE: "recoverable",
-                    ExecutionStatus.COMPLETED: "completed",
-                    ExecutionStatus.FAILED: "failed",
-                    ExecutionStatus.INTERRUPTED: "interrupted",
-                }
-                db.execute(
-                    """UPDATE dispatches SET status=?, error=?, updated_at=?
-                       WHERE target_execution_id=?""",
-                    (dispatch_status_by_execution[status], error, _now(), execution_id),
-                )
+        else:
+            dispatch_status_by_execution = {
+                ExecutionStatus.QUEUED: "queued",
+                ExecutionStatus.RUNNING: "running",
+                ExecutionStatus.RECOVERABLE: "recoverable",
+                ExecutionStatus.COMPLETED: "completed",
+                ExecutionStatus.FAILED: "failed",
+                ExecutionStatus.INTERRUPTED: "interrupted",
+            }
+            db.execute(
+                """UPDATE dispatches SET status=?, error=?, updated_at=?
+                   WHERE target_execution_id=?""",
+                (dispatch_status_by_execution[status], error, _now(), execution_id),
+            )
 
     def set_objective_status(
         self, objective_id: str, status: ObjectiveStatus, result: str | None = None
@@ -301,27 +368,36 @@ class StateStore:
                 (status.value, result, _now(), objective_id),
             )
 
-    def approve_contract(self, objective_id: str) -> dict[str, Any]:
+    def authorize_investigation(self, objective_id: str) -> dict[str, Any]:
         with self._lock, self._connect() as db:
-            row = db.execute("SELECT contract_id, requirements_json FROM objectives WHERE id=?",
+            row = db.execute(
+                "SELECT investigate_on_completion, investigation_authorized, "
+                "investigation_authorization_id FROM objectives WHERE id=?",
                              (objective_id,)).fetchone()
             if row is None:
                 raise KeyError(f"Unknown objective {objective_id}")
-            if not json.loads(row["requirements_json"]):
-                raise ValueError("A contract cannot be approved without at least one requirement")
-            contract_id = row["contract_id"] or f"contract-{uuid.uuid4().hex[:12]}"
+            if not row["investigate_on_completion"]:
+                raise ValueError("Objective must opt in to event-driven investigation first")
+            if row["investigation_authorized"] and row["investigation_authorization_id"]:
+                return {
+                    "authorized": True,
+                    "authorization_id": row["investigation_authorization_id"],
+                    "already_authorized": True,
+                }
             approved_at = _now()
-            db.execute("""UPDATE objectives SET contract_id=?, contract_approved=1, updated_at=?
-                           WHERE id=?""", (contract_id, approved_at, objective_id))
             decision_id = f"dec-{uuid.uuid4().hex[:12]}"
+            db.execute(
+                """UPDATE objectives SET investigation_authorized=1,
+                   investigation_authorization_id=?, updated_at=? WHERE id=?""",
+                (decision_id, approved_at, objective_id),
+            )
             db.execute(
                 """INSERT INTO decisions(id, objective_id, text, created_at, resolved_at, resolution)
                    VALUES (?, ?, ?, ?, ?, ?)""",
-                (decision_id, objective_id, f"Approve contract {contract_id}", approved_at,
-                 approved_at, "Explicit approval received through the controller interface."),
+                (decision_id, objective_id, "Authorize Inquisition event investigation", approved_at,
+                 approved_at, "Explicit authorization received through the controller interface."),
             )
-        return {"contract_id": contract_id, "approved": True, "approved_at": approved_at,
-                "decision_id": decision_id}
+        return {"authorized": True, "authorization_id": decision_id, "authorized_at": approved_at}
 
     def add_decision(self, objective_id: str, execution_id: str | None, text: str) -> str:
         decision_id = f"dec-{uuid.uuid4().hex[:12]}"
@@ -451,6 +527,13 @@ class StateStore:
         return artifact_id
 
     def append_event(self, event: dict[str, Any]) -> ExecutionEvent:
+        with self._lock, self._connect() as db:
+            return self._append_event_in_transaction(db, event)
+
+    @staticmethod
+    def _append_event_in_transaction(
+        db: sqlite3.Connection, event: dict[str, Any]
+    ) -> ExecutionEvent:
         payload = event.get("payload", {})
         payload_json = _json(payload)
         payload_sha = hashlib.sha256(payload_json.encode("utf-8")).hexdigest()
@@ -466,21 +549,22 @@ class StateStore:
             int(event.get("sequence", 0)), event["method"], event.get("source", "sdk_stream"),
             event.get("observed_at", _now()), payload_json, payload_sha,
         )
-        with self._lock, self._connect() as db:
-            db.execute(
-                """INSERT OR IGNORE INTO events
-                   (execution_id, event_key, thread_id, turn_id, sequence, method, source,
-                    observed_at, payload_json, payload_sha256)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                values,
-            )
-            row = db.execute(
-                "SELECT * FROM events WHERE execution_id=? AND event_key=?",
-                (event["execution_id"], event_key),
-            ).fetchone()
-            if row["payload_sha256"] != payload_sha:
-                raise ValueError(f"Conflicting evidence for duplicate event key {event_key}")
-            return self._event(row)
+        db.execute(
+            """INSERT OR IGNORE INTO events
+               (execution_id, event_key, thread_id, turn_id, sequence, method, source,
+                observed_at, payload_json, payload_sha256)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            values,
+        )
+        row = db.execute(
+            "SELECT * FROM events WHERE execution_id=? AND event_key=?",
+            (event["execution_id"], event_key),
+        ).fetchone()
+        if row is None:
+            raise RuntimeError("Event insert did not produce a persisted event")
+        if row["payload_sha256"] != payload_sha:
+            raise ValueError(f"Conflicting evidence for duplicate event key {event_key}")
+        return StateStore._event(row)
 
     def get_objective(self, objective_id: str) -> Objective:
         with self._connect() as db:
@@ -498,7 +582,8 @@ class StateStore:
             requirements=tuple(json.loads(row["requirements_json"])), workspace=row["workspace"],
             status=ObjectiveStatus(row["status"]), created_at=row["created_at"], updated_at=row["updated_at"],
             investigate_on_completion=bool(row["investigate_on_completion"]),
-            contract_id=row["contract_id"], contract_approved=bool(row["contract_approved"]),
+            investigation_authorized=bool(row["investigation_authorized"]),
+            investigation_authorization_id=row["investigation_authorization_id"],
             result=row["result"], decisions=tuple(dict(item) for item in decisions),
             execution_ids=tuple(item["id"] for item in executions),
         )

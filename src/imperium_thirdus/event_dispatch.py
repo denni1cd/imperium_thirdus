@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Awaitable, Callable
-
-
-PackageBuilder = Callable[..., Awaitable[dict[str, Any]] | dict[str, Any]]
+from typing import Any, Callable
 
 
 class EventDispatcher:
@@ -15,14 +12,12 @@ class EventDispatcher:
         registry: Any,
         executor: Any,
         rules: list[dict[str, Any]],
-        package_builders: dict[str, PackageBuilder],
         assignment_builders: dict[str, Callable[..., str]],
     ) -> None:
         self.store = store
         self.registry = registry
         self.executor = executor
         self.rules = rules
-        self.package_builders = package_builders
         self.assignment_builders = assignment_builders
 
     async def dispatch(self, event: Any, event_type: str, source_execution_id: str) -> list[dict[str, Any]]:
@@ -43,27 +38,25 @@ class EventDispatcher:
             if condition == "objective.investigate_on_completion" and not objective.investigate_on_completion:
                 outcomes.append({"status": "skipped", "reason": "objective did not request milestone investigation"})
                 continue
-            if rule.get("requires_approved_contract") and not objective.contract_approved:
-                outcomes.append({"status": "skipped", "reason": "contract approval is required by the target capability"})
+            if rule.get("requires_explicit_authorization") and not objective.investigation_authorized:
+                outcomes.append({"status": "skipped", "reason": "explicit investigation authorization is required"})
                 continue
             capability_id = str(rule["capability_id"])
-            trigger = str(rule["trigger"])
-            dispatch_key = f"event-{event.id}:{capability_id}:{trigger}"
+            assignment_type = str(rule["assignment_type"])
+            dispatch_key = f"event-{event.id}:{capability_id}:{assignment_type}"
             claimed = self.store.claim_dispatch(
                 dispatch_key,
                 event.id,
                 capability_id,
                 source_execution_id=source_execution_id,
-                trigger=trigger,
+                trigger=assignment_type,
             )
             if not claimed:
                 outcomes.append({"status": "duplicate_ignored", "dispatch_key": dispatch_key})
                 continue
             try:
                 capability = await self.registry.select(source.workspace, capability_id)
-                package_builder_key = str(rule["package_builder"])
                 assignment_builder_key = str(rule["assignment_builder"])
-                package_builder = self.package_builders[package_builder_key]
                 assignment_builder = self.assignment_builders[assignment_builder_key]
                 target = self.store.create_dispatched_execution(
                     dispatch_key,
@@ -78,8 +71,7 @@ class EventDispatcher:
                     objective=objective,
                     source_event=event,
                     capability=capability,
-                    trigger=trigger,
-                    package_builder=package_builder,
+                    assignment_type=assignment_type,
                     assignment_builder=assignment_builder,
                 )
                 self.store.set_dispatch(

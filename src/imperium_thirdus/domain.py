@@ -44,8 +44,8 @@ class Objective:
     created_at: str
     updated_at: str
     investigate_on_completion: bool = False
-    contract_id: str | None = None
-    contract_approved: bool = False
+    investigation_authorized: bool = False
+    investigation_authorization_id: str | None = None
     result: str | None = None
     decisions: tuple[dict[str, Any], ...] = ()
     execution_ids: tuple[str, ...] = ()
