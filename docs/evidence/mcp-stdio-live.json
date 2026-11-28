@@ -1,0 +1,40 @@
+{
+  "server_name": "imperium-thirdus",
+  "server_version": "0.1.0",
+  "protocol_version": "2025-11-25",
+  "tool_names": [
+    "thirdus_approve_contract",
+    "thirdus_commission",
+    "thirdus_get_evidence",
+    "thirdus_get_objective",
+    "thirdus_interrupt_execution",
+    "thirdus_list_capabilities",
+    "thirdus_list_objectives",
+    "thirdus_message_execution",
+    "thirdus_purge_obsolete",
+    "thirdus_replay_dispatches",
+    "thirdus_resolve_decision",
+    "thirdus_resume_execution",
+    "thirdus_status"
+  ],
+  "auth": {
+    "auth_mode": "chatgpt",
+    "plan_type": "plus",
+    "requires_openai_auth": true,
+    "rate_limit_reached_type": null,
+    "primary": {
+      "used_percent": 54,
+      "window_minutes": 300
+    },
+    "secondary": {
+      "used_percent": 0,
+      "window_minutes": 10080
+    },
+    "credits_available": false,
+    "credits_unlimited": false,
+    "sdk_version": "0.172.0"
+  },
+  "database": "C:\\Users\\Zero\\AppData\\Local\\Temp\\thirdus-mcp-smoke-4iop1lxm\\state.sqlite3",
+  "objective_count": 0,
+  "active_execution_count": 0
+}

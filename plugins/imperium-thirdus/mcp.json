@@ -1,0 +1,16 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "imperium_thirdus": {
+      "type": "stdio",
+      "command": "py",
+      "args": ["-3.10", "-m", "imperium_thirdus.cli", "mcp-stdio"],
+      "cwd": "${PLUGIN_ROOT}",
+      "env": {
+        "IMPERIUM_THIRDUS_EVENT_RULES": "C:\\Users\\Zero\\python_projects\\ai\\imperium_thirdus\\src\\imperium_thirdus\\event_routes.json",
+        "LOCALAPPDATA": "C:\\Users\\Zero\\AppData\\Local",
+        "PYTHONPATH": "C:\\Users\\Zero\\python_projects\\ai\\imperium_thirdus\\src;C:\\Users\\Zero\\python_projects\\ai\\imperium_thirdus\\.venv\\Lib\\site-packages"
+      }
+    }
+  }
+}

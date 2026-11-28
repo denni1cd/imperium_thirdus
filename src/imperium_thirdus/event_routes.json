@@ -1,0 +1,26 @@
+{
+  "rules": [
+    {
+      "event_type": "execution.completed",
+      "source_kind": "objective",
+      "capability_id": "adeptus-inquisition",
+      "trigger": "MAJOR_MILESTONE",
+      "condition": "objective.investigate_on_completion",
+      "requires_approved_contract": true,
+      "package_builder": "inquisition_event_v1",
+      "assignment_builder": "inquisition_event_v1",
+      "enabled": true
+    },
+    {
+      "event_type": "execution.failed",
+      "source_kind": "objective",
+      "capability_id": "adeptus-inquisition",
+      "trigger": "TERMINAL_FAILURE",
+      "condition": "objective.investigate_on_completion",
+      "requires_approved_contract": true,
+      "package_builder": "inquisition_event_v1",
+      "assignment_builder": "inquisition_event_v1",
+      "enabled": true
+    }
+  ]
+}

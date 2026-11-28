@@ -1,0 +1,709 @@
+"""Deterministic objective lifecycle around independent Codex execution threads."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import asdict
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
+import uuid
+from typing import Any, Callable
+
+from .capabilities import CapabilityRegistry
+from .codex_runtime import CodexRuntime, RuntimeThread, RuntimeTurn, normalize_status
+from .context import build_investigation_assignment, build_inquisition_package
+from .domain import (
+    Capability,
+    Execution,
+    ExecutionEvent,
+    ExecutionStatus,
+    Objective,
+    ObjectiveStatus,
+)
+from .event_dispatch import EventDispatcher
+from .store import StateStore
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def _safe_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+
+
+class ThirdusController:
+    """Owns durable state and active SDK work; chat conversation IDs are never stored."""
+
+    def __init__(
+        self,
+        store: StateStore,
+        runtime: CodexRuntime,
+        registry: CapabilityRegistry,
+        *,
+        event_rules: list[dict[str, Any]] | None = None,
+    ) -> None:
+        self.store = store
+        self.runtime = runtime
+        self.registry = registry
+        self.event_rules = event_rules or []
+        self._tasks: dict[str, asyncio.Task[Any]] = {}
+        self.dispatcher = EventDispatcher(
+            store,
+            registry,
+            self,
+            self.event_rules,
+            package_builders={"inquisition_event_v1": build_inquisition_package},
+            assignment_builders={"inquisition_event_v1": build_investigation_assignment},
+        )
+        self.auth: dict[str, Any] | None = None
+
+    async def start(self) -> dict[str, Any]:
+        self.auth = await self.runtime.start()
+        await self.recover()
+        await self.replay_pending_dispatches()
+        return self.auth
+
+    async def stop(self, timeout: float = 8.0) -> None:
+        # Closing a Work conversation detaches the local observer; it is not an
+        # execution cancellation request. Runtime turns are reconciled at next start.
+        for execution in self.store.active_executions():
+            if execution.thread_id and execution.turn_id:
+                self._record_controller_event(execution.id, "execution.controller_detaching", {
+                    "thread_id": execution.thread_id,
+                    "turn_id": execution.turn_id,
+                    "reason": "MCP connection is closing; the native Codex turn was not interrupted.",
+                })
+        pending = list(self._tasks.values())
+        if pending:
+            try:
+                await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=timeout)
+            except TimeoutError:
+                for task in pending:
+                    task.cancel()
+        await self.runtime.close()
+
+    async def commission(
+        self,
+        original_request: str,
+        requirements: list[str],
+        workspace: Path,
+        capability_id: str | None = None,
+        strategy: str | None = None,
+        *,
+        investigate_on_completion: bool = False,
+        contract_id: str | None = None,
+    ) -> dict[str, Any]:
+        if not self.auth:
+            raise RuntimeError("Controller has not authenticated through the existing ChatGPT subscription")
+        if not original_request.strip():
+            raise ValueError("An objective cannot be empty")
+        root = Path(workspace).expanduser().resolve(strict=True)
+        if not root.is_dir():
+            raise NotADirectoryError(root)
+        capability = await self.registry.select(root, capability_id) if capability_id else None
+        objective = self.store.create_objective(
+            original_request.strip(),
+            [item.strip() for item in requirements if item.strip()],
+            str(root),
+            investigate_on_completion=investigate_on_completion,
+            contract_id=contract_id,
+        )
+        execution = self.store.create_execution(objective.id, str(root), capability.id if capability else None)
+        prompt = self._objective_prompt(objective, strategy)
+        self._spawn(execution.id, self._execute(execution.id, prompt, capability))
+        return {
+            "objective_id": objective.id,
+            "execution_id": execution.id,
+            "status": execution.status.value,
+            "workspace": str(root),
+            "capability_id": capability.id if capability else None,
+            "contract_approved": False,
+        }
+
+    @staticmethod
+    def _objective_prompt(objective: Objective, strategy: str | None) -> str:
+        requirements = "\n".join(f"- {item}" for item in objective.requirements) or "- No separate acceptance criteria supplied."
+        prompt = (
+            "Original objective from the Emperor:\n"
+            f"{objective.original_request}\n\n"
+            "Applicable requirements:\n"
+            f"{requirements}\n\n"
+            f"Assigned workspace: {objective.workspace}\n"
+            "Respect the assigned workspace and the selected capability's existing workflow. "
+            "Do not modify installed Adeptus skill files. Report actual outcomes and limitations."
+        )
+        if strategy and strategy.strip():
+            prompt += "\n\nExecution strategy supplied for this objective:\n" + strategy.strip()
+        return prompt
+
+    def _spawn(self, execution_id: str, coroutine: Any) -> None:
+        task = asyncio.create_task(coroutine, name=f"thirdus:{execution_id}")
+        self._tasks[execution_id] = task
+
+        def done(completed: asyncio.Task[Any]) -> None:
+            self._tasks.pop(execution_id, None)
+            if not completed.cancelled():
+                try:
+                    completed.exception()
+                except Exception:
+                    pass
+
+        task.add_done_callback(done)
+
+    async def _execute(
+        self,
+        execution_id: str,
+        prompt: str,
+        capability: Capability | None,
+        *,
+        dispatch_key: str | None = None,
+    ) -> None:
+        execution = self.store.get_execution(execution_id)
+        try:
+            thread = await self.runtime.create_thread(Path(execution.workspace))
+            self.store.set_execution_runtime(execution.id, thread.id, None)
+            self._record_controller_event(execution.id, "execution.thread_started", {
+                "thread_id": thread.id,
+                "capability_id": capability.id if capability else None,
+                "workspace": execution.workspace,
+            })
+            turn = await self.runtime.begin_turn(thread, prompt, capability)
+            self.store.set_execution_turn(execution.id, turn.turn_id)
+            self._record_controller_event(execution.id, "execution.turn_started", {
+                "thread_id": turn.thread_id,
+                "turn_id": turn.turn_id,
+                "capability_id": capability.id if capability else None,
+            })
+            await self._consume_turn(execution.id, turn, dispatch_key=dispatch_key)
+        except asyncio.CancelledError:
+            self.store.set_execution_status(
+                execution.id, ExecutionStatus.RECOVERABLE,
+                error="Controller task was cancelled before a terminal runtime receipt was recorded.",
+            )
+            raise
+        except Exception as exc:
+            self._record_controller_event(execution.id, "execution.controller_error", {
+                "error_type": type(exc).__name__, "message": str(exc),
+            })
+            current = self.store.get_execution(execution.id)
+            status = ExecutionStatus.RECOVERABLE if current.thread_id else ExecutionStatus.FAILED
+            self.store.set_execution_status(
+                execution.id, status, error=f"{type(exc).__name__}: {exc}"
+            )
+            self._refresh_objective_status(execution.objective_id)
+            if dispatch_key:
+                self.store.set_dispatch(dispatch_key, "blocked", error=f"{type(exc).__name__}: {exc}")
+            elif status == ExecutionStatus.FAILED:
+                failed = self.store.get_execution(execution.id)
+                terminal = self._record_controller_event(execution.id, "execution.terminal", {
+                    "execution_id": execution.id,
+                    "thread_id": failed.thread_id,
+                    "turn_id": failed.turn_id,
+                    "status": status.value,
+                    "error": failed.error,
+                }, event_key=f"terminal:{execution.id}:{failed.turn_id or 'no-turn'}")
+                await self.dispatcher.dispatch(terminal, "execution.failed", execution.id)
+                self._refresh_objective_status(execution.objective_id)
+
+    async def _consume_turn(
+        self, execution_id: str, turn: RuntimeTurn, *, dispatch_key: str | None = None
+    ) -> None:
+        final_status: str | None = None
+        errors: list[str] = []
+        messages: list[str] = []
+        try:
+            async for event in self.runtime.stream(turn):
+                stored = self.store.append_event({"execution_id": execution_id, **event})
+                self._capture_artifacts(execution_id, event)
+                status = self._turn_status(event)
+                if status:
+                    final_status = status
+                if event["method"] in {"error", "turn/error", "codex/event/error"}:
+                    errors.append(_safe_json(event["payload"]))
+                message = self._agent_message(event)
+                if message:
+                    messages.append(message)
+        except Exception as exc:
+            errors.append(f"{type(exc).__name__}: {exc}")
+            self._record_controller_event(execution_id, "execution.stream_error", {
+                "error_type": type(exc).__name__, "message": str(exc),
+                "thread_id": turn.thread_id, "turn_id": turn.turn_id,
+            })
+
+        status = self._execution_status(final_status, errors)
+        result = messages[-1] if messages else None
+        error = "\n".join(errors) if errors else None
+        self.store.set_execution_status(execution_id, status, result=result, error=error)
+        current = self.store.get_execution(execution_id)
+        terminal = self._record_controller_event(execution_id, "execution.terminal", {
+            "execution_id": execution_id,
+            "thread_id": current.thread_id,
+            "turn_id": current.turn_id,
+            "status": status.value,
+            "result_source": "sdk_agent_message" if result else None,
+            "error": error,
+        }, event_key=f"terminal:{execution_id}:{current.turn_id or 'no-turn'}")
+        if dispatch_key:
+            self.store.set_dispatch(
+                dispatch_key,
+                "completed" if status == ExecutionStatus.COMPLETED else status.value,
+                target_execution_id=execution_id,
+                error=error,
+            )
+        elif status in {ExecutionStatus.COMPLETED, ExecutionStatus.FAILED}:
+            event_type = "execution.completed" if status == ExecutionStatus.COMPLETED else "execution.failed"
+            await self.dispatcher.dispatch(terminal, event_type, execution_id)
+        self._refresh_objective_status(current.objective_id)
+
+    @staticmethod
+    def _turn_status(event: dict[str, Any]) -> str | None:
+        payload = event.get("payload", {})
+        turn = payload.get("turn", {}) if isinstance(payload, dict) else {}
+        status = turn.get("status") if isinstance(turn, dict) else None
+        status = status or payload.get("status")
+        return normalize_status(status)
+
+    @staticmethod
+    def _execution_status(status: str | None, errors: list[str]) -> ExecutionStatus:
+        if status in {"completed", "succeeded", "success"}:
+            return ExecutionStatus.COMPLETED
+        if status in {"failed", "errored", "error"}:
+            return ExecutionStatus.FAILED
+        if status in {"interrupted", "cancelled", "canceled"}:
+            return ExecutionStatus.INTERRUPTED
+        return ExecutionStatus.RECOVERABLE
+
+    @staticmethod
+    def _agent_message(event: dict[str, Any]) -> str | None:
+        payload = event.get("payload", {})
+        item = payload.get("item", {}) if isinstance(payload, dict) else {}
+        if isinstance(item, dict) and item.get("type") == "agentMessage" and isinstance(item.get("text"), str):
+            return item["text"]
+        return None
+
+    def _capture_artifacts(self, execution_id: str, event: dict[str, Any]) -> None:
+        payload = event.get("payload", {})
+        item = payload.get("item", {}) if isinstance(payload, dict) else {}
+        if not isinstance(item, dict) or item.get("type") != "fileChange":
+            return
+        execution = self.store.get_execution(execution_id)
+        workspace = Path(execution.workspace).resolve()
+        known = {(row["path"], row["sha256"]) for row in self.store.list_artifacts(execution_id)}
+        for change in item.get("changes", []):
+            raw_path = change.get("path") if isinstance(change, dict) else None
+            if not raw_path:
+                continue
+            candidate = Path(str(raw_path))
+            if not candidate.is_absolute():
+                candidate = workspace / candidate
+            resolved = candidate.resolve()
+            try:
+                resolved.relative_to(workspace)
+            except ValueError:
+                # Preserve the path as evidence but never inspect outside the assigned workspace.
+                path_text = str(candidate)
+                sha = None
+            else:
+                path_text = str(resolved)
+                sha = hashlib.sha256(resolved.read_bytes()).hexdigest() if resolved.is_file() else None
+            kind = str(change.get("kind", "file_change"))
+            if (path_text, sha) not in known:
+                self.store.add_artifact(execution_id, path_text, kind, "sdk_file_change", sha)
+
+    def _record_controller_event(
+        self, execution_id: str, method: str, payload: dict[str, Any], *, event_key: str | None = None
+    ) -> ExecutionEvent:
+        execution = self.store.get_execution(execution_id)
+        raw = _safe_json(payload)
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        unique = f"controller:{method}:{uuid.uuid4().hex}"
+        return self.store.append_event({
+            "execution_id": execution_id,
+            "event_key": event_key or unique,
+            "thread_id": execution.thread_id,
+            "turn_id": execution.turn_id,
+            "sequence": 0,
+            "method": method,
+            "source": "controller_receipt",
+            "observed_at": _now(),
+            "payload": {**payload, "controller_payload_sha256": digest},
+        })
+
+    async def list_capabilities(self, workspace: Path) -> list[dict[str, Any]]:
+        return [asdict(item) for item in await self.registry.discover(workspace)]
+
+    async def list_objectives(self, status: str | None = None) -> list[dict[str, Any]]:
+        return [self._objective_dict(item) for item in self.store.list_objectives(status)]
+
+    async def get_objective(self, objective_id: str) -> dict[str, Any]:
+        objective = self.store.get_objective(objective_id)
+        executions = self.store.list_executions(objective_id)
+        return {
+            **self._objective_dict(objective),
+            "executions": [asdict(item) for item in executions],
+            "artifacts": [artifact for item in executions for artifact in self.store.list_artifacts(item.id)],
+            "dispatches": self.store.list_dispatches(objective_id),
+        }
+
+    @staticmethod
+    def _objective_dict(objective: Objective) -> dict[str, Any]:
+        value = asdict(objective)
+        value["status"] = objective.status.value
+        return value
+
+    async def approve_objective(self, objective_id: str) -> dict[str, Any]:
+        result = self.store.approve_contract(objective_id)
+        await self.replay_pending_dispatches(objective_id)
+        self._refresh_objective_status(objective_id)
+        return result
+
+    async def message(self, execution_id: str, text: str, decision: bool = False) -> dict[str, Any]:
+        execution = self.store.get_execution(execution_id)
+        if not text.strip():
+            raise ValueError("A message cannot be empty")
+        if execution.status != ExecutionStatus.RUNNING or not execution.thread_id or not execution.turn_id:
+            if decision:
+                decision_id = self.store.add_decision(execution.objective_id, execution_id, text.strip())
+                self.store.resolve_decision(decision_id, text.strip())
+                self._refresh_objective_status(execution.objective_id)
+                return {"execution_id": execution_id, "status": "recorded_not_delivered",
+                        "decision": True, "decision_id": decision_id}
+            raise RuntimeError("Execution is not actively streaming; use resume with an explicit continuation")
+        await self.runtime.message(execution.thread_id, execution.turn_id, text.strip())
+        decision_id = None
+        if decision:
+            decision_id = self.store.add_decision(execution.objective_id, execution_id, text.strip())
+            self.store.resolve_decision(decision_id, text.strip())
+            self._refresh_objective_status(execution.objective_id)
+        self._record_controller_event(execution_id, "execution.user_message", {
+            "text": text.strip(), "decision": decision, "decision_id": decision_id,
+            "turn_id": execution.turn_id,
+        })
+        return {"execution_id": execution_id, "status": "sent", "decision": decision,
+                "decision_id": decision_id}
+
+    async def resolve_decision(self, decision_id: str, resolution: str) -> dict[str, Any]:
+        if not resolution.strip():
+            raise ValueError("Decision resolution cannot be empty")
+        result = self.store.resolve_decision(decision_id, resolution.strip())
+        self._refresh_objective_status(result["objective_id"])
+        return result
+
+    async def interrupt(self, execution_id: str) -> dict[str, Any]:
+        execution = self.store.get_execution(execution_id)
+        if execution.status not in {ExecutionStatus.RUNNING, ExecutionStatus.RECOVERABLE}:
+            return {"execution_id": execution.id, "status": execution.status.value,
+                    "interrupted": False, "reason": "execution is not running"}
+        if not execution.thread_id or not execution.turn_id:
+            self.store.set_execution_status(
+                execution_id, ExecutionStatus.RECOVERABLE,
+                error="No runtime turn identifier is available to interrupt safely.",
+            )
+            return {"execution_id": execution.id, "status": "recoverable", "interrupted": False}
+        await self.runtime.interrupt(execution.thread_id, execution.turn_id)
+        self._record_controller_event(execution.id, "execution.interrupt_requested", {
+            "thread_id": execution.thread_id, "turn_id": execution.turn_id,
+        })
+        return {"execution_id": execution.id, "status": "interrupt_requested", "interrupted": True}
+
+    async def resume(self, execution_id: str, continuation: str) -> dict[str, Any]:
+        execution = self.store.get_execution(execution_id)
+        if execution.status not in {ExecutionStatus.INTERRUPTED, ExecutionStatus.RECOVERABLE}:
+            raise ValueError(f"Execution {execution_id} cannot be resumed from {execution.status.value}")
+        if not continuation.strip():
+            raise ValueError("Resume requires an explicit continuation; Thirdus will not replay the original prompt")
+        if not execution.thread_id:
+            raise RuntimeError("No Codex thread ID was persisted; this execution is recoverable only by investigation")
+
+        snapshot = await self.runtime.inspect_thread(execution.thread_id)
+        self._append_recovered_events(execution.id, snapshot["events"])
+        last_status = snapshot["turns"][-1]["status"] if snapshot["turns"] else None
+        if last_status == "in_progress":
+            return {"execution_id": execution.id, "status": "recoverable",
+                    "reason": "Codex reports an active turn; no duplicate turn was started."}
+        if last_status in {"completed", "failed", "interrupted", "cancelled", "canceled"}:
+            reconciled = self._execution_status(last_status, [])
+            self.store.set_execution_status(execution.id, reconciled)
+            if reconciled in {ExecutionStatus.COMPLETED, ExecutionStatus.FAILED}:
+                terminal = self._record_controller_event(execution.id, "execution.terminal", {
+                    "execution_id": execution.id,
+                    "thread_id": execution.thread_id,
+                    "turn_id": execution.turn_id,
+                    "status": reconciled.value,
+                    "result_source": "app_server_recovery",
+                }, event_key=f"terminal:{execution.id}:{execution.turn_id or 'no-turn'}")
+                event_type = "execution.completed" if reconciled == ExecutionStatus.COMPLETED else "execution.failed"
+                await self.dispatcher.dispatch(terminal, event_type, execution.id)
+            if reconciled == ExecutionStatus.COMPLETED:
+                self._refresh_objective_status(execution.objective_id)
+                return {"execution_id": execution.id, "status": "completed",
+                        "reason": "Persisted Codex history shows the previous turn completed; no new turn was started."}
+
+        turn = await self.runtime.resume_thread(
+            execution.thread_id, Path(execution.workspace), continuation.strip()
+        )
+        self.store.set_execution_runtime(execution.id, turn.thread_id, turn.turn_id)
+        self._record_controller_event(execution.id, "execution.resumed", {
+            "thread_id": turn.thread_id, "turn_id": turn.turn_id,
+            "continuation_sha256": hashlib.sha256(continuation.strip().encode("utf-8")).hexdigest(),
+        })
+        self._spawn(execution.id, self._consume_turn(execution.id, turn))
+        return {"execution_id": execution.id, "status": "running", "thread_id": turn.thread_id,
+                "turn_id": turn.turn_id, "original_prompt_replayed": False}
+
+    async def recover(self) -> list[dict[str, Any]]:
+        reconciled: list[dict[str, Any]] = []
+        for execution in self.store.active_executions():
+            if not execution.thread_id:
+                self.store.set_execution_status(
+                    execution.id, ExecutionStatus.RECOVERABLE,
+                    error="Controller restarted before a Codex thread identifier was persisted; no work was replayed.",
+                )
+                reconciled.append({"execution_id": execution.id, "status": "recoverable",
+                                   "reason": "missing thread id; not restarted"})
+                continue
+            try:
+                snapshot = await self.runtime.inspect_thread(execution.thread_id)
+            except Exception as exc:
+                self.store.set_execution_status(
+                    execution.id, ExecutionStatus.RECOVERABLE,
+                    error=f"Could not reconcile persisted Codex thread: {type(exc).__name__}: {exc}",
+                )
+                reconciled.append({"execution_id": execution.id, "status": "recoverable",
+                                   "reason": f"{type(exc).__name__}: {exc}"})
+                continue
+            self._append_recovered_events(execution.id, snapshot["events"])
+            last_status = snapshot["turns"][-1]["status"] if snapshot["turns"] else None
+            if last_status == "in_progress":
+                status = ExecutionStatus.RECOVERABLE
+                reason = "Codex reports an active turn without a live local stream; no new turn was started."
+            elif last_status in {"completed", "failed", "interrupted", "cancelled", "canceled"}:
+                status = self._execution_status(last_status, [])
+                reason = f"Reconciled persisted Codex turn status: {last_status}."
+            else:
+                status = ExecutionStatus.RECOVERABLE
+                reason = f"Codex history did not report a terminal turn status ({last_status!r}); no turn was restarted."
+            result = self._recovered_result(snapshot["events"], execution.thread_id)
+            self.store.set_execution_status(execution.id, status, result=result, error=reason if status == ExecutionStatus.RECOVERABLE else None)
+            self._record_controller_event(execution.id, "execution.recovery_reconciled", {
+                "thread_status": snapshot["status"], "latest_turn_status": last_status,
+                "status": status.value, "reason": reason,
+                "evidence_coverage": snapshot.get("coverage", {}),
+            })
+            if status in {ExecutionStatus.COMPLETED, ExecutionStatus.FAILED}:
+                terminal = self._record_controller_event(execution.id, "execution.terminal", {
+                    "execution_id": execution.id,
+                    "thread_id": execution.thread_id,
+                    "turn_id": execution.turn_id,
+                    "status": status.value,
+                    "result_source": "app_server_recovery" if result else None,
+                    "error": reason if status == ExecutionStatus.FAILED else None,
+                }, event_key=f"terminal:{execution.id}:{execution.turn_id or 'no-turn'}")
+                event_type = "execution.completed" if status == ExecutionStatus.COMPLETED else "execution.failed"
+                await self.dispatcher.dispatch(terminal, event_type, execution.id)
+            reconciled.append({"execution_id": execution.id, "status": status.value, "reason": reason})
+        for dispatch in self.store.all_dispatches():
+            if dispatch["status"] == "claimed" and not dispatch["target_execution_id"]:
+                self.store.set_dispatch(dispatch["dispatch_key"], "ambiguous",
+                                        error="Controller restarted after dispatch claim but before target thread ID was durable.")
+            elif dispatch["target_execution_id"]:
+                try:
+                    target = self.store.get_execution(dispatch["target_execution_id"])
+                except KeyError:
+                    continue
+                if target.status in {ExecutionStatus.COMPLETED, ExecutionStatus.FAILED, ExecutionStatus.INTERRUPTED}:
+                    outcome = "completed" if target.status == ExecutionStatus.COMPLETED else target.status.value
+                    self.store.set_dispatch(dispatch["dispatch_key"], outcome,
+                                            target_execution_id=target.id, error=target.error)
+        for objective in self.store.list_objectives():
+            self._refresh_objective_status(objective.id)
+        return reconciled
+
+    async def replay_pending_dispatches(self, objective_id: str | None = None) -> list[dict[str, Any]]:
+        outcomes: list[dict[str, Any]] = []
+        for execution in self.store.all_executions():
+            if execution.status not in {ExecutionStatus.COMPLETED, ExecutionStatus.FAILED}:
+                continue
+            if objective_id and execution.objective_id != objective_id:
+                continue
+            objective = self.store.get_objective(execution.objective_id)
+            terminal_events = [event for event in self._all_events(execution.id)
+                               if event.method == "execution.terminal"]
+            if terminal_events:
+                event_type = "execution.completed" if execution.status == ExecutionStatus.COMPLETED else "execution.failed"
+                outcomes.extend(await self.dispatcher.dispatch(terminal_events[-1], event_type, execution.id))
+        return outcomes
+
+    def _append_recovered_events(self, execution_id: str, events: list[dict[str, Any]]) -> None:
+        for event in events:
+            self.store.append_event({"execution_id": execution_id, **event})
+
+    @staticmethod
+    def _recovered_result(events: list[dict[str, Any]], root_thread_id: str | None = None) -> str | None:
+        messages = []
+        for event in events:
+            if root_thread_id and event.get("thread_id") != root_thread_id:
+                continue
+            item = event.get("payload", {}).get("item", {})
+            if isinstance(item, dict) and item.get("type") == "agentMessage" and isinstance(item.get("text"), str):
+                messages.append(item["text"])
+        return messages[-1] if messages else None
+
+    async def start_investigation(
+        self,
+        *,
+        target_execution: Execution,
+        source_execution: Execution,
+        objective: Objective,
+        source_event: ExecutionEvent,
+        capability: Capability,
+        trigger: str,
+        package_builder: Callable[..., Any],
+        assignment_builder: Callable[..., str],
+    ) -> None:
+        evidence_dir = self._managed_evidence_dir(Path(objective.workspace), objective.id, source_execution.id)
+        evidence_dir.mkdir(parents=True, exist_ok=True)
+        source_events = self._all_events(source_execution.id)
+        source_artifacts = self.store.list_artifacts(source_execution.id)
+        coverage_receipts = [
+            event.payload.get("evidence_coverage")
+            for event in source_events
+            if event.method == "execution.recovery_reconciled"
+            and event.payload.get("evidence_coverage")
+        ]
+        bundle = {
+            "schema": "imperium-thirdus-execution-evidence-v1",
+            "source_execution": asdict(source_execution),
+            "source_objective": {
+                "id": objective.id,
+                "original_request": objective.original_request,
+                "requirements": list(objective.requirements),
+            },
+            "evidence_coverage": {
+                "selection": "all persisted execution events; no finding-based filtering",
+                "sources": sorted({event.source for event in source_events}),
+                "sdk_stream_notifications_filtered": False,
+                "historical_recovery_receipts": coverage_receipts,
+            "limitations": [
+                "Internal model reasoning and some system-level traces are not exposed as runtime evidence.",
+                *(
+                    [] if coverage_receipts and all(
+                        receipt.get("turn_history") == "complete"
+                        and receipt.get("child_thread_enumeration") == "complete"
+                        for receipt in coverage_receipts
+                    ) else [
+                        "App Server history may be incomplete or unavailable; inspect the recovery coverage receipts."
+                    ]
+                ),
+            ],
+            },
+            "events": [asdict(event) for event in source_events],
+            "artifacts": source_artifacts,
+        }
+        bundle_path = evidence_dir / f"bundle-{source_execution.id}.json"
+        bundle_sha = self._write_managed_json(bundle_path, bundle, Path(objective.workspace))
+        self.store.add_artifact(
+            source_execution.id, str(bundle_path), "execution_evidence_bundle",
+            "thirdus_complete_event_export", bundle_sha, managed=True,
+        )
+
+        package_path = evidence_dir / f"event-{source_event.id}.json"
+        package = package_builder(
+            event_id=f"evt-{source_event.id}-{source_execution.id}",
+            trigger=trigger,
+            objective=self._objective_dict(objective),
+            source_execution=asdict(source_execution),
+            artifacts=source_artifacts,
+            evidence_path=str(bundle_path),
+            capability_path=capability.path,
+        )
+        package_sha = self._write_managed_json(package_path, package, Path(objective.workspace))
+        self.store.add_artifact(
+            source_execution.id, str(package_path), "inquisition_event_package",
+            "thirdus_skill_invocation_contract", package_sha, managed=True,
+        )
+        assignment = assignment_builder(str(package_path), trigger)
+        self._record_controller_event(target_execution.id, "investigation.input_prepared", {
+            "source_execution_id": source_execution.id,
+            "source_event_id": source_event.id,
+            "capability_id": capability.id,
+            "event_package_path": str(package_path),
+            "event_package_sha256": package_sha,
+            "evidence_bundle_path": str(bundle_path),
+            "evidence_bundle_sha256": bundle_sha,
+        })
+        self._spawn(
+            target_execution.id,
+            self._execute(target_execution.id, assignment, capability,
+                          dispatch_key=f"event-{source_event.id}:{capability.id}:{trigger}"),
+        )
+
+    def _managed_evidence_dir(self, workspace: Path, objective_id: str, execution_id: str) -> Path:
+        root = Path(workspace).resolve(strict=True)
+        target = root / ".imperium-thirdus" / "evidence" / objective_id / execution_id
+        resolved_parent = target.parent.resolve()
+        resolved_parent.relative_to(root)
+        if target.exists() and target.is_symlink():
+            raise ValueError("Refusing to write evidence through a workspace symlink")
+        return target
+
+    @staticmethod
+    def _write_managed_json(path: Path, value: dict[str, Any], workspace: Path) -> str:
+        root = Path(workspace).resolve(strict=True)
+        resolved_parent = path.parent.resolve()
+        resolved_parent.relative_to(root)
+        payload = json.dumps(value, indent=2, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+        temporary = path.with_suffix(path.suffix + ".tmp")
+        temporary.write_bytes(payload)
+        temporary.replace(path)
+        return hashlib.sha256(payload).hexdigest()
+
+    def _all_events(self, execution_id: str) -> list[ExecutionEvent]:
+        result: list[ExecutionEvent] = []
+        after_id = 0
+        while True:
+            page = self.store.list_events(execution_id, after_id=after_id, limit=1000)
+            if not page:
+                return result
+            result.extend(page)
+            after_id = page[-1].id
+
+    async def get_evidence(
+        self, execution_id: str, *, after_id: int = 0, limit: int = 100
+    ) -> dict[str, Any]:
+        self.store.get_execution(execution_id)
+        events = self.store.list_events(execution_id, after_id=after_id, limit=limit)
+        return {
+            "execution_id": execution_id,
+            "events": [asdict(event) for event in events],
+            "next_after_id": events[-1].id if events else after_id,
+            "has_more": len(events) == limit,
+        }
+
+    async def purge(self, older_than: str) -> dict[str, int]:
+        return self.store.purge_obsolete(older_than)
+
+    def _refresh_objective_status(self, objective_id: str) -> None:
+        objective = self.store.get_objective(objective_id)
+        if any(item["resolved_at"] is None for item in objective.decisions):
+            self.store.set_objective_status(objective_id, ObjectiveStatus.NEEDS_DECISION)
+            return
+        executions = self.store.list_executions(objective_id)
+        if not executions or any(item.status in {
+            ExecutionStatus.QUEUED, ExecutionStatus.RUNNING, ExecutionStatus.RECOVERABLE
+        } for item in executions):
+            self.store.set_objective_status(objective_id, ObjectiveStatus.ACTIVE)
+            return
+        primary = [item for item in executions if item.kind == "objective"]
+        if not primary:
+            self.store.set_objective_status(objective_id, ObjectiveStatus.ACTIVE)
+        elif any(item.status == ExecutionStatus.FAILED for item in primary):
+            self.store.set_objective_status(objective_id, ObjectiveStatus.FAILED)
+        elif any(item.status == ExecutionStatus.INTERRUPTED for item in primary):
+            self.store.set_objective_status(objective_id, ObjectiveStatus.INTERRUPTED)
+        else:
+            result = next((item.result for item in primary if item.result), None)
+            self.store.set_objective_status(objective_id, ObjectiveStatus.COMPLETED, result)
