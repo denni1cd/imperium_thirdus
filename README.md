@@ -46,8 +46,8 @@ Status reads saved objective and execution records through a read-only SQLite co
 
 1. Read `status` to inspect persisted controller state. Execution commands check the subscription runtime before doing work.
 2. Use `list-capabilities <workspace>` to discover native skills when a capability is requested or needed.
-3. Run `commission` only when persistent execution is requested. Preserve the original request and stated requirements; save the returned objective and execution IDs.
-4. Inspect work using `list-objectives`, `get-objective`, and `get-evidence`. Use the targeted message, decision, interrupt, and resume commands only when requested.
+3. Run `commission` only when persistent execution is requested. Preserve the original request and stated requirements; when selecting a skill, also provide its complete task brief with `--assignment`. Save the returned objective and execution IDs.
+4. Inspect work using `list-objectives`, `get-objective`, and `get-evidence`. Separate CLI message and interrupt commands are routed to the process that owns the active SDK turn.
 5. If the Emperor explicitly authorizes event-driven Inquisition review or recovery, run `authorize-investigation <objective_id>`. This permission is persisted as a Thirdus decision and does not authorize source changes or adoption.
 
 The full operating rules are in [the Imperium Thirdus skill](skills/imperium-thirdus/SKILL.md). [Operations](docs/OPERATIONS.md) describes state, recovery, review dispatch, and retention.
@@ -68,7 +68,7 @@ Run the offline regression suite from the repository root:
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-The suite covers persistence, recovery decisions, execution isolation, event idempotency, explicit investigation authorization, legacy-state migration, terminal-event atomicity, evidence integrity, thread history pagination, runtime sandbox configuration, and CLI/skill packaging. It uses temporary state and fake runtimes; it does not commission objectives or start a native Codex execution.
+The suite covers persistence, recovery decisions, execution isolation, owner-routed cross-process controls, event idempotency, explicit investigation authorization, legacy-state migration, terminal-event atomicity, evidence integrity, thread history pagination, runtime sandbox configuration, and CLI/skill packaging. It uses temporary state and fake runtimes; genuine SDK boundary and recovery executions are recorded separately and do not create objectives in the user's database.
 
 ## Project notes
 

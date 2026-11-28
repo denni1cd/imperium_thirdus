@@ -18,10 +18,10 @@ flowchart LR
 
 - **Skill:** gives Codex operating rules and invokes the local CLI. It is installed under the user's ordinary `.codex/skills` directory.
 - **CLI:** provides explicit commands for status, discovery, objective lifecycle, evidence, dispatch, and retention. It has no plugin or MCP transport.
-- **Controller:** commissions durable objectives, creates independent Codex threads, captures events, targets interactions by execution ID, recovers persisted turns, and dispatches eligible terminal events.
+- **Controller:** commissions durable objectives, creates independent Codex threads, captures events, routes live controls through the owning controller session, recovers persisted turns, and dispatches eligible terminal events.
 - **Capability registry:** queries the native runtime for capabilities available in the assigned workspace. Engine behavior is selected from discovered metadata and policy data rather than a hardcoded founding-skill branch.
 - **Codex runtime:** uses the official Python SDK for turns and a narrow App Server bridge for operations not exposed by the SDK, including complete paginated history, child-thread enumeration, and recovery.
-- **SQLite store:** persists objectives, explicit investigation authorization decisions, execution relationships, event payloads with hashes, artifacts, and idempotent dispatch claims.
+- **SQLite store:** persists objectives, explicit investigation authorization decisions, execution relationships and controller ownership, event payloads with hashes, artifacts, durable message/interrupt requests, and idempotent dispatch claims.
 - **Event route data:** `src/imperium_thirdus/event_routes.json` maps eligible terminal events to Inquisition. The controller claims dispatches transactionally; replaying the same source event cannot create a second review.
 
 ## Context and evidence
@@ -30,9 +30,11 @@ An investigation gets a new Codex thread and a fresh plain-language assignment c
 
 The evidence envelope is bounded by what the SDK and App Server expose. Thirdus captures all notifications yielded by the SDK stream and uses App Server history pagination and child enumeration during recovery. It records explicit coverage and warnings. It cannot claim evidence the runtime did not expose, nor guarantee that a reviewer successfully read the package when its own tools fail.
 
+The original objective and its acceptance requirements remain authoritative in SQLite. A selected skill receives a separate explicit assignment event as its complete task brief, without the caller's orchestration instructions or objective-wide requirements. The skill keeps its normal methodology and internal delegation; Thirdus remains responsible for commissioning, monitoring, retrieval and objective-level acceptance checks.
+
 ## Lifecycle and safety
 
-Each objective may have multiple executions. An execution stores its native thread and turn identifiers. A CLI process shutdown detaches local stream observation without sending a Codex interrupt. On a normal controller startup, Thirdus reconciles saved thread and turn state before deciding whether execution is active, completed, failed, interrupted, or recoverable; it does not resubmit an uncertain original prompt.
+Each objective may have multiple executions. An execution stores its native thread, current turn, and owning controller session. The Python SDK starts a stdio App Server that is owned by that client process; a different SDK process cannot steer the live turn handle by thread ID. Separate message and interrupt CLI invocations therefore write a targeted SQLite request for the execution's owning process, which validates the exact thread/turn IDs before delivery. Pending requests are failed and claimed-but-unacknowledged requests are marked ambiguous when the owner exits; neither is automatically replayed. On normal controller startup, Thirdus reconciles complete saved thread and turn history before deciding whether execution is completed, failed, interrupted or recoverable; it does not resubmit an uncertain original prompt. Terminal receipts and current turn pointers use the latest App Server turn ID. A transport close without a confirmed terminal receipt remains recoverable.
 
 The `status` command is deliberately local and read-only: it opens an existing SQLite database in `mode=ro` without schema initialization, starting a Codex SDK, querying authentication, reconciling executions, or replaying pending dispatches. The skill passes the standard per-user local application data path explicitly so host sandbox `LOCALAPPDATA` redirection cannot select an empty per-run database. This avoids nested SDK startup and prevents a status check from triggering an eligible Inquisition execution. Execution commands independently verify ChatGPT subscription authentication and live rate limits before work begins.
 

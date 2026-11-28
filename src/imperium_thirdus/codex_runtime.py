@@ -379,7 +379,13 @@ class CodexRuntime:
         codex = self._require_codex()
         await codex._client.turn_interrupt(thread_id, turn_id)
 
-    async def resume_thread(self, thread_id: str, cwd: Path, prompt: str) -> RuntimeTurn:
+    async def resume_thread(
+        self,
+        thread_id: str,
+        cwd: Path,
+        prompt: str,
+        capability: Capability | None = None,
+    ) -> RuntimeTurn:
         root = Path(cwd).resolve()
         thread = await self._require_codex().thread_resume(
             thread_id,
@@ -389,7 +395,7 @@ class CodexRuntime:
             sandbox=self.sandbox,
         )
         handle = await thread.turn(
-            prompt,
+            self._input(prompt, capability),
             approval_mode=self.approval_mode,
             sandbox=self.sandbox,
             source="imperium-thirdus-resume",

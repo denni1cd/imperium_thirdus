@@ -51,6 +51,8 @@ class ThirdusController:
         self.registry = registry
         self.event_rules = event_rules or []
         self._tasks: dict[str, asyncio.Task[Any]] = {}
+        self._control_task: asyncio.Task[Any] | None = None
+        self._control_stopping = False
         self._session_id = f"session-{uuid.uuid4().hex}"
         self._session_registered = False
         self._started = False
@@ -71,10 +73,21 @@ class ThirdusController:
             may_reconcile = self.store.register_controller_session(self._session_id, os.getpid())
             self._session_registered = True
             self._started = True
+            self._control_stopping = False
+            self._control_task = asyncio.create_task(
+                self._serve_control_requests(), name=f"thirdus-control:{self._session_id}"
+            )
             if may_reconcile:
                 await self.recover()
                 await self.replay_pending_dispatches()
         except BaseException:
+            if self._control_task is not None:
+                self._control_task.cancel()
+                try:
+                    await self._control_task
+                except asyncio.CancelledError:
+                    pass
+                self._control_task = None
             if self._session_registered:
                 self.store.unregister_controller_session(self._session_id)
                 self._session_registered = False
@@ -87,13 +100,19 @@ class ThirdusController:
         try:
             await self.wait_for_local_tasks()
         finally:
+            self._control_stopping = True
             try:
-                await self.runtime.close()
+                if self._control_task is not None:
+                    await asyncio.shield(self._control_task)
             finally:
-                if self._session_registered:
-                    self.store.unregister_controller_session(self._session_id)
-                    self._session_registered = False
-                self._started = False
+                self._control_task = None
+                try:
+                    await self.runtime.close()
+                finally:
+                    if self._session_registered:
+                        self.store.unregister_controller_session(self._session_id)
+                        self._session_registered = False
+                    self._started = False
 
     async def wait_for_local_tasks(self) -> None:
         """Wait for local work and any child work those tasks dispatch."""
@@ -104,6 +123,59 @@ class ThirdusController:
             # Include work spawned by completed tasks before declaring the queue drained.
             await asyncio.sleep(0)
 
+    async def _serve_control_requests(self) -> None:
+        """Deliver separate-CLI controls through the process that owns the SDK handles."""
+        while True:
+            requests = self.store.claim_control_requests(self._session_id)
+            for request in requests:
+                execution_id = request["execution_id"]
+                try:
+                    execution = self.store.get_execution(execution_id)
+                    if (
+                        execution.controller_session_id != self._session_id
+                        or execution.status != ExecutionStatus.RUNNING
+                        or execution.thread_id != request["thread_id"]
+                        or execution.turn_id != request["turn_id"]
+                    ):
+                        self.store.complete_control_request(
+                            request["request_id"], "failed",
+                            error="The execution's owner, status, thread, or turn changed before delivery.",
+                        )
+                        continue
+                    payload = request["payload"]
+                    if request["action"] == "message":
+                        result = await self.message(
+                            execution_id, str(payload.get("text", "")),
+                            decision=bool(payload.get("decision", False)),
+                        )
+                    else:
+                        result = await self.interrupt(execution_id)
+                    self.store.complete_control_request(
+                        request["request_id"], "delivered", result=result
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    error = f"{type(exc).__name__}: {exc}"
+                    try:
+                        self._record_controller_event(execution_id, "execution.control_request_ambiguous", {
+                            "request_id": request["request_id"],
+                            "action": request["action"],
+                            "thread_id": request["thread_id"],
+                            "turn_id": request["turn_id"],
+                            "error": error,
+                        })
+                        self.store.complete_control_request(
+                            request["request_id"], "ambiguous", error=error
+                        )
+                    except Exception:
+                        # A claimed request is intentionally left non-replayable if even its
+                        # outcome receipt cannot be committed. Session cleanup marks it ambiguous.
+                        pass
+            if self._control_stopping and not requests:
+                return
+            await asyncio.sleep(0.05)
+
     async def commission(
         self,
         original_request: str,
@@ -112,6 +184,7 @@ class ThirdusController:
         capability_id: str | None = None,
         strategy: str | None = None,
         *,
+        delegate_assignment: str | None = None,
         investigate_on_completion: bool = False,
     ) -> dict[str, Any]:
         if not self.auth:
@@ -122,6 +195,12 @@ class ThirdusController:
         if not root.is_dir():
             raise NotADirectoryError(root)
         capability = await self.registry.select(root, capability_id) if capability_id else None
+        if capability and not (delegate_assignment and delegate_assignment.strip()):
+            raise ValueError("A separate delegate assignment is required when a capability is selected")
+        if capability and strategy and strategy.strip():
+            raise ValueError(
+                "Do not pass controller strategy with a selected capability; include only worker instructions in delegate_assignment"
+            )
         objective, execution = self.store.create_objective_with_execution(
             original_request.strip(),
             [item.strip() for item in requirements if item.strip()],
@@ -129,7 +208,18 @@ class ThirdusController:
             capability.id if capability else None,
             investigate_on_completion=investigate_on_completion,
         )
-        prompt = self._objective_prompt(objective, strategy)
+        prompt = self._objective_prompt(objective, strategy, capability, delegate_assignment)
+        assignment_record = (
+            delegate_assignment.strip() if capability and delegate_assignment else prompt
+        )
+        self._record_controller_event(execution.id, "execution.assignment_prepared", {
+            "assignment": assignment_record,
+            "assignment_sha256": hashlib.sha256(assignment_record.encode("utf-8")).hexdigest(),
+            "controller_prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+            "capability_id": capability.id if capability else None,
+            "scope": "selected_capability_assignment" if capability else "direct_objective_prompt",
+            "objective_request_sha256": hashlib.sha256(objective.original_request.encode("utf-8")).hexdigest(),
+        })
         self._spawn(execution.id, self._execute(execution.id, prompt, capability))
         return {
             "objective_id": objective.id,
@@ -141,7 +231,25 @@ class ThirdusController:
         }
 
     @staticmethod
-    def _objective_prompt(objective: Objective, strategy: str | None) -> str:
+    def _objective_prompt(
+        objective: Objective,
+        strategy: str | None,
+        capability: Capability | None = None,
+        delegate_assignment: str | None = None,
+    ) -> str:
+        if capability is not None:
+            if not (delegate_assignment and delegate_assignment.strip()):
+                raise ValueError("A separate delegate assignment is required when a capability is selected")
+            return (
+                "Follow the selected capability's installed skill and normal methodology, including its "
+                "own appropriate independent review or internal delegation. Thirdus owns objective "
+                "commissioning, orchestration, monitoring, evidence retrieval, and objective-level "
+                "acceptance checks; do not perform those controller duties or invoke the Thirdus CLI.\n\n"
+                f"Assigned workspace: {objective.workspace}\n\n"
+                "Capability assignment:\n"
+                f"{delegate_assignment.strip()}\n\n"
+                "Do not modify installed Adeptus skill files. Report actual outcomes and limitations."
+            )
         requirements = "\n".join(f"- {item}" for item in objective.requirements) or "- No separate acceptance criteria supplied."
         prompt = (
             "Original objective from the Emperor:\n"
@@ -181,7 +289,10 @@ class ThirdusController:
         execution = self.store.get_execution(execution_id)
         try:
             thread = await self.runtime.create_thread(Path(execution.workspace))
-            self.store.set_execution_runtime(execution.id, thread.id, None)
+            self.store.set_execution_runtime(
+                execution.id, thread.id, None,
+                controller_session_id=self._session_id if self._session_registered else None,
+            )
             self._record_controller_event(execution.id, "execution.thread_started", {
                 "thread_id": thread.id,
                 "capability_id": capability.id if capability else None,
@@ -223,12 +334,24 @@ class ThirdusController:
                     dispatch_key=dispatch_key,
                     dispatch_status="blocked" if dispatch_key else None,
                     event_key=f"terminal:{execution.id}:{failed.turn_id or 'no-turn'}",
+                    replace_result=True,
                 )
             else:
-                self.store.set_execution_status(
-                    execution.id, status, error=error,
+                recoverable = self.store.get_execution(execution.id)
+                self._record_execution_status_with_event(
+                    execution.id, status, {
+                        "execution_id": execution.id,
+                        "thread_id": recoverable.thread_id,
+                        "turn_id": recoverable.turn_id,
+                        "status": status.value,
+                        "error": error,
+                    },
+                    error=error,
                     dispatch_key=dispatch_key,
                     dispatch_status="blocked" if dispatch_key else None,
+                    event_key=f"recoverable:{execution.id}:{recoverable.turn_id or 'no-turn'}",
+                    method="execution.recoverable",
+                    replace_result=True,
                 )
             self._refresh_objective_status(execution.objective_id)
             if not dispatch_key and status == ExecutionStatus.FAILED:
@@ -264,12 +387,16 @@ class ThirdusController:
         status = self._execution_status(final_status, errors)
         result = messages[-1] if messages else None
         error = "\n".join(errors) if errors else None
-        current = self.store.get_execution(execution_id)
-        terminal = self._record_execution_status_with_event(
+        method = (
+            "execution.recoverable"
+            if status == ExecutionStatus.RECOVERABLE
+            else "execution.terminal"
+        )
+        receipt = self._record_execution_status_with_event(
             execution_id, status, {
                 "execution_id": execution_id,
-                "thread_id": current.thread_id,
-                "turn_id": current.turn_id,
+                "thread_id": turn.thread_id,
+                "turn_id": turn.turn_id,
                 "status": status.value,
                 "result_source": "sdk_agent_message" if result else None,
                 "error": error,
@@ -280,12 +407,14 @@ class ThirdusController:
             dispatch_status=(
                 "completed" if status == ExecutionStatus.COMPLETED else status.value
             ) if dispatch_key else None,
-            event_key=f"terminal:{execution_id}:{current.turn_id or 'no-turn'}",
+            event_key=f"terminal:{execution_id}:{turn.turn_id or 'no-turn'}",
+            method=method,
+            replace_result=True,
         )
         current = self.store.get_execution(execution_id)
         if not dispatch_key and status in {ExecutionStatus.COMPLETED, ExecutionStatus.FAILED}:
             event_type = "execution.completed" if status == ExecutionStatus.COMPLETED else "execution.failed"
-            await self.dispatcher.dispatch(terminal, event_type, execution_id)
+            await self.dispatcher.dispatch(receipt, event_type, execution_id)
         self._refresh_objective_status(current.objective_id)
 
     @staticmethod
@@ -353,7 +482,13 @@ class ThirdusController:
 
     @staticmethod
     def _controller_event_record(
-        execution: Execution, method: str, payload: dict[str, Any], *, event_key: str | None = None
+        execution: Execution,
+        method: str,
+        payload: dict[str, Any],
+        *,
+        event_key: str | None = None,
+        thread_id: str | None = None,
+        turn_id: str | None = None,
     ) -> dict[str, Any]:
         raw = _safe_json(payload)
         digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
@@ -361,8 +496,8 @@ class ThirdusController:
         return {
             "execution_id": execution.id,
             "event_key": event_key or unique,
-            "thread_id": execution.thread_id,
-            "turn_id": execution.turn_id,
+            "thread_id": thread_id or execution.thread_id,
+            "turn_id": turn_id or execution.turn_id,
             "sequence": 0,
             "method": method,
             "source": "controller_receipt",
@@ -381,14 +516,19 @@ class ThirdusController:
         dispatch_key: str | None = None,
         dispatch_status: str | None = None,
         event_key: str,
+        method: str = "execution.terminal",
+        replace_result: bool = False,
     ) -> ExecutionEvent:
         execution = self.store.get_execution(execution_id)
         event = self._controller_event_record(
-            execution, "execution.terminal", payload, event_key=event_key
+            execution, method, payload, event_key=event_key,
+            thread_id=payload.get("thread_id"), turn_id=payload.get("turn_id"),
         )
         return self.store.set_execution_status_with_event(
             execution_id, status, event, result=result, error=error,
             dispatch_key=dispatch_key, dispatch_status=dispatch_status,
+            thread_id=payload.get("thread_id"), turn_id=payload.get("turn_id"),
+            replace_result=replace_result,
         )
 
     async def list_capabilities(self, workspace: Path) -> list[dict[str, Any]]:
@@ -484,36 +624,104 @@ class ThirdusController:
         try:
             snapshot = await self.runtime.inspect_thread(execution.thread_id)
             self._append_recovered_events(execution.id, snapshot["events"])
-            last_status = snapshot["turns"][-1]["status"] if snapshot["turns"] else None
-            if last_status == "in_progress":
+            turns = snapshot.get("turns", [])
+            latest_turn = turns[-1] if turns else None
+            latest_turn_id = str(latest_turn.get("id")) if latest_turn and latest_turn.get("id") else None
+            latest_status = normalize_status(latest_turn.get("status")) if latest_turn else None
+            history_complete = snapshot.get("coverage", {}).get("turn_history", "complete") == "complete"
+            if not history_complete or not latest_turn_id:
+                reason = "Codex history is incomplete or has no identifiable latest turn; resume was not started."
+                deferred = self._controller_event_record(execution, "execution.resume_deferred", {
+                    "execution_id": execution.id,
+                    "thread_id": execution.thread_id,
+                    "latest_turn_id": latest_turn_id,
+                    "latest_turn_status": latest_status,
+                    "reason": reason,
+                    "evidence_coverage": snapshot.get("coverage", {}),
+                }, event_key=f"resume-deferred:{execution.id}:incomplete:{execution.turn_id or 'no-turn'}",
+                   thread_id=execution.thread_id, turn_id=execution.turn_id)
+                self.store.set_execution_status_with_event(
+                    execution.id, ExecutionStatus.RECOVERABLE, deferred,
+                    error=reason, replace_result=True,
+                )
                 return {"execution_id": execution.id, "status": "recoverable",
-                        "reason": "Codex reports an active turn; no duplicate turn was started."}
-            if last_status in {"completed", "failed", "interrupted", "cancelled", "canceled"}:
-                reconciled = self._execution_status(last_status, [])
-                if reconciled in {ExecutionStatus.COMPLETED, ExecutionStatus.FAILED}:
-                    terminal = self._record_execution_status_with_event(
-                        execution.id, reconciled, {
-                            "execution_id": execution.id,
-                            "thread_id": execution.thread_id,
-                            "turn_id": execution.turn_id,
-                            "status": reconciled.value,
-                            "result_source": "app_server_recovery",
-                        },
-                        event_key=f"terminal:{execution.id}:{execution.turn_id or 'no-turn'}",
-                    )
-                    event_type = "execution.completed" if reconciled == ExecutionStatus.COMPLETED else "execution.failed"
-                    await self.dispatcher.dispatch(terminal, event_type, execution.id)
-                else:
-                    self.store.set_execution_status(execution.id, reconciled)
-                if reconciled == ExecutionStatus.COMPLETED:
-                    self._refresh_objective_status(execution.objective_id)
-                    return {"execution_id": execution.id, "status": "completed",
-                            "reason": "Persisted Codex history shows the previous turn completed; no new turn was started."}
+                        "thread_id": execution.thread_id, "turn_id": execution.turn_id,
+                        "reason": reason}
 
-            turn = await self.runtime.resume_thread(
-                execution.thread_id, Path(execution.workspace), continuation.strip()
+            if latest_status == "in_progress":
+                reason = "Codex history reports an active turn; no competing continuation was started."
+                deferred = self._controller_event_record(execution, "execution.resume_deferred", {
+                    "execution_id": execution.id,
+                    "thread_id": execution.thread_id, "turn_id": latest_turn_id,
+                    "latest_turn_status": latest_status, "reason": reason,
+                }, event_key=f"resume-deferred:{execution.id}:{latest_turn_id}:in-progress",
+                   thread_id=execution.thread_id, turn_id=latest_turn_id)
+                self.store.set_execution_status_with_event(
+                    execution.id, ExecutionStatus.RECOVERABLE, deferred,
+                    thread_id=execution.thread_id, turn_id=latest_turn_id,
+                    error=reason, replace_result=True,
+                )
+                return {"execution_id": execution.id, "status": "recoverable",
+                        "thread_id": execution.thread_id, "turn_id": latest_turn_id, "reason": reason}
+
+            if latest_status not in {"completed", "failed", "interrupted", "cancelled", "canceled"}:
+                reason = f"Codex history did not provide a resumable terminal turn ({latest_status!r})."
+                deferred = self._controller_event_record(execution, "execution.resume_deferred", {
+                    "execution_id": execution.id,
+                    "thread_id": execution.thread_id, "turn_id": latest_turn_id,
+                    "latest_turn_status": latest_status, "reason": reason,
+                }, event_key=f"resume-deferred:{execution.id}:{latest_turn_id}:unknown",
+                   thread_id=execution.thread_id, turn_id=latest_turn_id)
+                self.store.set_execution_status_with_event(
+                    execution.id, ExecutionStatus.RECOVERABLE, deferred,
+                    thread_id=execution.thread_id, turn_id=latest_turn_id,
+                    error=reason, replace_result=True,
+                )
+                return {"execution_id": execution.id, "status": "recoverable",
+                        "thread_id": execution.thread_id, "turn_id": latest_turn_id, "reason": reason}
+
+            reconciled = self._execution_status(latest_status, [])
+            recovered_result = self._recovered_result(snapshot["events"], execution.thread_id, latest_turn_id)
+            reconciliation_error = "Codex history reports failed." if reconciled == ExecutionStatus.FAILED else None
+            terminal = self._record_execution_status_with_event(
+                execution.id, reconciled, {
+                    "execution_id": execution.id,
+                    "thread_id": execution.thread_id,
+                    "turn_id": latest_turn_id,
+                    "status": reconciled.value,
+                    "result_source": "app_server_recovery" if recovered_result else None,
+                    "error": reconciliation_error,
+                },
+                result=recovered_result,
+                error=reconciliation_error,
+                event_key=f"reconciled-terminal:{execution.id}:{latest_turn_id}",
+                replace_result=True,
             )
-            self.store.set_execution_runtime(execution.id, turn.thread_id, turn.turn_id)
+            if reconciled in {ExecutionStatus.COMPLETED, ExecutionStatus.FAILED}:
+                event_type = "execution.completed" if reconciled == ExecutionStatus.COMPLETED else "execution.failed"
+                await self.dispatcher.dispatch(terminal, event_type, execution.id)
+            if reconciled == ExecutionStatus.COMPLETED:
+                self._refresh_objective_status(execution.objective_id)
+                return {"execution_id": execution.id, "status": "completed",
+                        "thread_id": execution.thread_id, "turn_id": latest_turn_id,
+                        "reason": "Persisted Codex history shows the previous turn completed; no new turn was started."}
+
+            capability = (
+                await self.registry.select(Path(execution.workspace), execution.capability_id)
+                if execution.capability_id else None
+            )
+            if capability is None:
+                turn = await self.runtime.resume_thread(
+                    execution.thread_id, Path(execution.workspace), continuation.strip()
+                )
+            else:
+                turn = await self.runtime.resume_thread(
+                    execution.thread_id, Path(execution.workspace), continuation.strip(), capability
+                )
+            self.store.set_execution_runtime(
+                execution.id, turn.thread_id, turn.turn_id,
+                controller_session_id=self._session_id,
+            )
             self._record_controller_event(execution.id, "execution.resumed", {
                 "thread_id": turn.thread_id, "turn_id": turn.turn_id,
                 "continuation_sha256": hashlib.sha256(continuation.strip().encode("utf-8")).hexdigest(),
@@ -590,8 +798,16 @@ class ThirdusController:
             return {"execution_id": execution.id, "status": "recoverable",
                     "reason": f"{type(exc).__name__}: {exc}"}
         self._append_recovered_events(execution.id, snapshot["events"])
-        last_status = snapshot["turns"][-1]["status"] if snapshot["turns"] else None
-        if last_status == "in_progress":
+        turns = snapshot.get("turns", [])
+        latest_turn = turns[-1] if turns else None
+        latest_turn_id = latest_turn.get("id") if latest_turn else None
+        last_status = normalize_status(latest_turn.get("status")) if latest_turn else None
+        coverage = snapshot.get("coverage", {})
+        history_complete = coverage.get("turn_history", "complete") == "complete"
+        if not history_complete:
+            status = ExecutionStatus.RECOVERABLE
+            reason = "Codex turn history is incomplete; runtime outcome remains uncertain."
+        elif last_status == "in_progress":
             status = ExecutionStatus.RECOVERABLE
             reason = "Codex reports an active turn without a live local stream; no new turn was started."
         elif last_status in {"completed", "failed", "interrupted", "cancelled", "canceled"}:
@@ -600,28 +816,48 @@ class ThirdusController:
         else:
             status = ExecutionStatus.RECOVERABLE
             reason = f"Codex history did not report a terminal turn status ({last_status!r}); no turn was restarted."
-        result = self._recovered_result(snapshot["events"], execution.thread_id)
-        self._record_controller_event(execution.id, "execution.recovery_reconciled", {
+        result = self._recovered_result(
+            snapshot["events"], execution.thread_id, str(latest_turn_id) if latest_turn_id else None
+        )
+        reconciliation_payload = {
             "thread_status": snapshot["status"], "latest_turn_status": last_status,
+            "latest_turn_id": latest_turn_id,
             "status": status.value, "reason": reason,
-            "evidence_coverage": snapshot.get("coverage", {}),
-        }, event_key=f"recovery:{execution.id}:{execution.turn_id or 'no-turn'}:{last_status}")
+            "evidence_coverage": coverage,
+        }
+        reconciliation_key = f"recovery-state:{execution.id}:{latest_turn_id or 'no-turn'}:{last_status}"
         if status in {ExecutionStatus.COMPLETED, ExecutionStatus.FAILED}:
+            self._record_controller_event(
+                execution.id, "execution.recovery_reconciled", reconciliation_payload,
+                event_key=reconciliation_key,
+            )
             terminal = self._record_execution_status_with_event(execution.id, status, {
                 "execution_id": execution.id,
                 "thread_id": execution.thread_id,
-                "turn_id": execution.turn_id,
+                "turn_id": str(latest_turn_id) if latest_turn_id else None,
                 "status": status.value,
                 "result_source": "app_server_recovery" if result else None,
                 "error": reason if status == ExecutionStatus.FAILED else None,
             }, result=result,
-               event_key=f"terminal:{execution.id}:{execution.turn_id or 'no-turn'}")
+               error=reason if status == ExecutionStatus.FAILED else None,
+               event_key=f"reconciled-terminal:{execution.id}:{latest_turn_id or 'no-turn'}",
+               replace_result=True)
             event_type = "execution.completed" if status == ExecutionStatus.COMPLETED else "execution.failed"
             await self.dispatcher.dispatch(terminal, event_type, execution.id)
         else:
-            self.store.set_execution_status(
-                execution.id, status, result=result,
+            reconciliation = self._controller_event_record(
+                execution, "execution.recovery_reconciled", reconciliation_payload,
+                event_key=reconciliation_key,
+                thread_id=execution.thread_id,
+                turn_id=str(latest_turn_id) if latest_turn_id and history_complete else execution.turn_id,
+            )
+            self.store.set_execution_status_with_event(
+                execution.id, status, reconciliation,
+                thread_id=execution.thread_id if history_complete else None,
+                turn_id=str(latest_turn_id) if latest_turn_id and history_complete else None,
+                result=result,
                 error=reason if status == ExecutionStatus.RECOVERABLE else None,
+                replace_result=True,
             )
         return {"execution_id": execution.id, "status": status.value, "reason": reason}
 
@@ -645,10 +881,16 @@ class ThirdusController:
             self.store.append_event({"execution_id": execution_id, **event})
 
     @staticmethod
-    def _recovered_result(events: list[dict[str, Any]], root_thread_id: str | None = None) -> str | None:
+    def _recovered_result(
+        events: list[dict[str, Any]],
+        root_thread_id: str | None = None,
+        turn_id: str | None = None,
+    ) -> str | None:
         messages = []
         for event in events:
             if root_thread_id and event.get("thread_id") != root_thread_id:
+                continue
+            if turn_id and event.get("turn_id") != turn_id:
                 continue
             item = event.get("payload", {}).get("item", {})
             if isinstance(item, dict) and item.get("type") == "agentMessage" and isinstance(item.get("text"), str):

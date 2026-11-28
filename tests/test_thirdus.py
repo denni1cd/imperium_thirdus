@@ -25,7 +25,7 @@ from imperium_thirdus.codex_runtime import (
     _codex_config_for_platform,
 )
 from imperium_thirdus.controller import ThirdusController
-from imperium_thirdus.domain import Capability, ExecutionStatus, ObjectiveStatus
+from imperium_thirdus.domain import Capability, Execution, ExecutionStatus, ObjectiveStatus
 from imperium_thirdus.event_dispatch import EventDispatcher
 from imperium_thirdus.cli import _load_event_rules, _status, build_parser
 from imperium_thirdus.store import StateStore
@@ -157,6 +157,16 @@ class ThirdusStoreTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "integrity mismatch"):
             self.store.list_events(execution.id)
 
+    def test_execution_runtime_activation_preserves_unresolved_objective_decisions(self) -> None:
+        objective = self.store.create_objective("request", ["criterion"], str(self.root))
+        execution = self.store.create_execution(objective.id, str(self.root), None)
+        self.store.add_decision(objective.id, execution.id, "Need the user's location")
+
+        self.store.set_execution_runtime(execution.id, "decision-thread", "decision-turn")
+
+        self.assertEqual(self.store.get_execution(execution.id).status, ExecutionStatus.RUNNING)
+        self.assertEqual(self.store.get_objective(objective.id).status, ObjectiveStatus.NEEDS_DECISION)
+
     def test_event_investigation_requires_opt_in_and_records_explicit_authorization(self) -> None:
         objective = self.store.create_objective("request", [], str(self.root))
         with self.assertRaisesRegex(ValueError, "opt in"):
@@ -222,7 +232,7 @@ class ThirdusStoreTests(unittest.TestCase):
         self.assertIn("investigation_authorized", columns)
         self.assertNotIn("contract_id", columns)
         self.assertNotIn("contract_approved", columns)
-        self.assertEqual(schema_version, 2)
+        self.assertEqual(schema_version, 3)
 
     def test_related_status_updates_roll_back_as_one_transaction(self) -> None:
         objective = self.store.create_objective("request", ["criterion"], str(self.root))
@@ -270,6 +280,44 @@ class ThirdusStoreTests(unittest.TestCase):
         self.assertEqual(self.store.get_execution(execution.id).result, None)
         self.assertEqual(self.store.list_events(execution.id), [])
 
+    def test_terminal_event_with_inconsistent_payload_ids_is_not_treated_as_idempotent(self) -> None:
+        objective = self.store.create_objective("request", ["criterion"], str(self.root))
+        execution = self.store.create_execution(objective.id, str(self.root), None)
+        self.store.set_execution_runtime(execution.id, "thread-1", "turn-1")
+        event = {
+            "execution_id": execution.id,
+            "event_key": f"terminal:{execution.id}:turn-1",
+            "thread_id": "thread-1",
+            "turn_id": "turn-1",
+            "sequence": 0,
+            "method": "execution.terminal",
+            "source": "controller_receipt",
+            "payload": {
+                "execution_id": execution.id,
+                "thread_id": "thread-1",
+                "turn_id": "turn-1",
+                "status": "interrupted",
+            },
+        }
+        self.store.set_execution_status_with_event(
+            execution.id, ExecutionStatus.INTERRUPTED, event,
+            thread_id="thread-1", turn_id="turn-1",
+        )
+        conflicting = {**event, "payload": {**event["payload"], "thread_id": "wrong-thread"}}
+
+        with self.assertRaisesRegex(ValueError, "Conflicting evidence"):
+            self.store.set_execution_status_with_event(
+                execution.id, ExecutionStatus.INTERRUPTED, conflicting,
+                thread_id="thread-1", turn_id="turn-1", result="must roll back", replace_result=True,
+            )
+
+        current = self.store.get_execution(execution.id)
+        self.assertEqual(current.status, ExecutionStatus.INTERRUPTED)
+        self.assertIsNone(current.result)
+        self.assertEqual(current.thread_id, "thread-1")
+        self.assertEqual(current.turn_id, "turn-1")
+        self.assertEqual(len(self.store.list_events(execution.id)), 1)
+
     def test_process_liveness_probe_does_not_terminate_another_process(self) -> None:
         process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
         try:
@@ -289,6 +337,37 @@ class ThirdusStoreTests(unittest.TestCase):
         with self.store._connect() as db:
             rows = db.execute("SELECT session_id FROM controller_sessions").fetchall()
         self.assertEqual([row["session_id"] for row in rows], ["current-session"])
+
+    def test_control_requests_are_bound_to_owner_and_never_replayed_after_owner_death(self) -> None:
+        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            self.assertTrue(self.store.register_controller_session("control-owner", process.pid))
+            objective = self.store.create_objective("request", ["criterion"], str(self.root))
+            execution = self.store.create_execution(objective.id, str(self.root), None)
+            self.store.set_execution_runtime(
+                execution.id, "owned-thread", "owned-turn", controller_session_id="control-owner"
+            )
+            claimed = self.store.enqueue_control_request(
+                execution.id, "message", {"text": "hello", "decision": False}
+            )
+            self.assertEqual(claimed["status"], "pending")
+            self.assertEqual((claimed["thread_id"], claimed["turn_id"]), ("owned-thread", "owned-turn"))
+            self.assertEqual([item["request_id"] for item in
+                              self.store.claim_control_requests("control-owner")], [claimed["request_id"]])
+            pending = self.store.enqueue_control_request(execution.id, "interrupt")
+
+            process.terminate()
+            process.wait(timeout=5)
+            self.store.register_controller_session("replacement-owner", os.getpid())
+
+            self.assertEqual(self.store.get_control_request(claimed["request_id"])["status"], "ambiguous")
+            self.assertEqual(self.store.get_control_request(pending["request_id"])["status"], "failed")
+            self.assertEqual(self.store.claim_control_requests("replacement-owner"), [])
+            self.assertIsNone(self.store.get_execution(execution.id).controller_session_id)
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=5)
 
     def test_execution_and_dispatch_status_update_roll_back_together(self) -> None:
         objective = self.store.create_objective("request", ["criterion"], str(self.root))
@@ -518,6 +597,469 @@ class IsolationAndDispatchTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self) -> None:
         self.temp.cleanup()
 
+    async def test_selected_capability_requires_a_separate_assignment(self) -> None:
+        runtime = GatedRuntime()
+        controller = ThirdusController(
+            self.store, runtime,
+            FakeRegistry(Capability("strategerium", "C:/skills/strategerium/SKILL.md", "strategy")),
+            event_rules=[],
+        )
+        controller.auth = {"auth_mode": "chatgpt"}
+
+        with self.assertRaisesRegex(ValueError, "delegate assignment"):
+            await controller.commission(
+                "CONTROLLER_ONLY_ORIGINAL_REQUEST",
+                ["CONTROLLER_ONLY_OBJECTIVE_REQUIREMENT"],
+                self.workspace,
+                "strategerium",
+                delegate_assignment="",
+            )
+
+        self.assertEqual(self.store.list_objectives(), [])
+
+    async def test_selected_capability_receives_only_the_explicit_assignment(self) -> None:
+        class CompletedCaptureRuntime(GatedRuntime):
+            def __init__(self) -> None:
+                super().__init__()
+                self.prompt: str | None = None
+
+            async def begin_turn(self, thread: RuntimeThread, prompt: str, _capability=None) -> RuntimeTurn:
+                self.prompt = prompt
+                return RuntimeTurn(thread.id, "assignment-turn", None)
+
+            async def stream(self, turn: RuntimeTurn):
+                yield {
+                    "thread_id": turn.thread_id,
+                    "turn_id": turn.turn_id,
+                    "sequence": 1,
+                    "method": "turn/completed",
+                    "source": "sdk_stream",
+                    "payload": {"turn": {"status": "completed"}},
+                }
+
+        runtime = CompletedCaptureRuntime()
+        controller = ThirdusController(
+            self.store, runtime,
+            FakeRegistry(Capability("strategerium", "C:/skills/strategerium/SKILL.md", "strategy")),
+            event_rules=[],
+        )
+        controller.auth = {"auth_mode": "chatgpt"}
+        original = "CONTROLLER_ONLY_ORIGINAL_REQUEST"
+        requirements = ["CONTROLLER_ONLY_OBJECTIVE_REQUIREMENT"]
+        assignment = "Write a household preparedness checklist with personalization fields."
+
+        receipt = await controller.commission(
+            original, requirements, self.workspace, "strategerium",
+            delegate_assignment=assignment,
+        )
+        await controller.wait_for_local_tasks()
+
+        stored = self.store.get_objective(receipt["objective_id"])
+        self.assertEqual(stored.original_request, original)
+        self.assertEqual(list(stored.requirements), requirements)
+        self.assertIn(assignment, runtime.prompt or "")
+        self.assertNotIn(original, runtime.prompt or "")
+        self.assertNotIn(requirements[0], runtime.prompt or "")
+        prepared = [event for event in self.store.list_events(receipt["execution_id"])
+                    if event.method == "execution.assignment_prepared"]
+        self.assertEqual(len(prepared), 1)
+        self.assertEqual(prepared[0].payload["assignment"], assignment)
+        self.assertEqual(
+            prepared[0].payload["assignment_sha256"],
+            hashlib.sha256(assignment.encode("utf-8")).hexdigest(),
+        )
+        self.assertEqual(
+            prepared[0].payload["controller_prompt_sha256"],
+            hashlib.sha256((runtime.prompt or "").encode("utf-8")).hexdigest(),
+        )
+        await controller.stop()
+
+    async def test_recovery_receipt_uses_latest_server_turn_id(self) -> None:
+        class LatestTurnRuntime(FakeRuntime):
+            async def start(self) -> dict[str, str]:
+                return {"auth_mode": "chatgpt"}
+
+            async def inspect_thread(self, thread_id: str) -> dict[str, object]:
+                self.inspected.append(thread_id)
+                return {
+                    "status": "idle",
+                    "turns": [{"id": "actual-latest-turn", "status": "completed"}],
+                    "events": [{
+                        "thread_id": thread_id,
+                        "turn_id": "actual-latest-turn",
+                        "sequence": 1,
+                        "method": "appServer/recoveredItem",
+                        "source": "app_server_recovery",
+                        "payload": {"turn_status": "completed", "item": {"type": "agentMessage", "text": "done"}},
+                    }],
+                }
+
+        objective = self.store.create_objective("request", ["criterion"], str(self.workspace))
+        execution = self.store.create_execution(objective.id, str(self.workspace), None)
+        self.store.set_execution_runtime(execution.id, "persisted-thread", "stale-turn-pointer")
+        self.store.set_execution_status(execution.id, ExecutionStatus.RECOVERABLE)
+        controller = ThirdusController(
+            self.store, LatestTurnRuntime(), FakeRegistry(Capability("x", "p", "d")), event_rules=[]
+        )
+
+        await controller.start()
+
+        latest = self.store.get_execution(execution.id)
+        terminal = next(event for event in self.store.list_events(execution.id)
+                        if event.method == "execution.terminal")
+        self.assertEqual(latest.turn_id, "actual-latest-turn")
+        self.assertEqual(terminal.turn_id, "actual-latest-turn")
+        self.assertEqual(terminal.payload["turn_id"], "actual-latest-turn")
+        await controller.stop()
+
+    async def test_incomplete_turn_history_cannot_finalize_or_replace_persisted_turn(self) -> None:
+        class PartialHistoryRuntime(FakeRuntime):
+            async def start(self) -> dict[str, str]:
+                return {"auth_mode": "chatgpt"}
+
+            async def inspect_thread(self, thread_id: str) -> dict[str, object]:
+                self.inspected.append(thread_id)
+                return {
+                    "status": "idle",
+                    "turns": [{"id": "possibly-latest-turn", "status": "completed"}],
+                    "events": [],
+                    "coverage": {"turn_history": "partial"},
+                }
+
+        objective = self.store.create_objective("request", ["criterion"], str(self.workspace))
+        execution = self.store.create_execution(objective.id, str(self.workspace), None)
+        self.store.set_execution_runtime(execution.id, "persisted-thread", "persisted-turn")
+        self.store.set_execution_status(execution.id, ExecutionStatus.RECOVERABLE)
+        runtime = PartialHistoryRuntime()
+        controller = ThirdusController(
+            self.store, runtime, FakeRegistry(Capability("x", "p", "d")), event_rules=[]
+        )
+
+        await controller.start()
+
+        reconciled = self.store.get_execution(execution.id)
+        methods = [event.method for event in self.store.list_events(execution.id)]
+        self.assertEqual(runtime.inspected, ["persisted-thread"])
+        self.assertEqual(reconciled.status, ExecutionStatus.RECOVERABLE)
+        self.assertEqual(reconciled.turn_id, "persisted-turn")
+        self.assertIn("execution.recovery_reconciled", methods)
+        self.assertNotIn("execution.terminal", methods)
+        await controller.stop()
+
+    async def test_resuming_interrupted_turn_preserves_its_existing_terminal_receipt(self) -> None:
+        class InterruptedRuntime(FakeRuntime):
+            def __init__(self) -> None:
+                super().__init__()
+                self.resumed: list[tuple[str, str, str]] = []
+
+            async def start(self) -> dict[str, str]:
+                return {"auth_mode": "chatgpt"}
+
+            async def inspect_thread(self, thread_id: str) -> dict[str, object]:
+                self.inspected.append(thread_id)
+                return {
+                    "status": "idle",
+                    "turns": [{"id": "interrupted-turn", "status": "interrupted"}],
+                    "events": [],
+                }
+
+            async def resume_thread(self, thread_id: str, _cwd: Path, prompt: str, _capability=None) -> RuntimeTurn:
+                self.resumed.append((thread_id, "interrupted-turn", prompt))
+                return RuntimeTurn(thread_id, "resumed-turn", None)
+
+            async def stream(self, turn: RuntimeTurn):
+                yield {
+                    "thread_id": turn.thread_id,
+                    "turn_id": turn.turn_id,
+                    "sequence": 1,
+                    "method": "turn/completed",
+                    "source": "sdk_stream",
+                    "payload": {"turn": {"status": "completed"}},
+                }
+
+        objective = self.store.create_objective("request", ["criterion"], str(self.workspace))
+        execution = self.store.create_execution(objective.id, str(self.workspace), None)
+        self.store.set_execution_runtime(execution.id, "resume-thread", "interrupted-turn")
+        receipt = {
+            "execution_id": execution.id,
+            "event_key": f"terminal:{execution.id}:interrupted-turn",
+            "thread_id": "resume-thread",
+            "turn_id": "interrupted-turn",
+            "sequence": 0,
+            "method": "execution.terminal",
+            "source": "controller_receipt",
+            "payload": {
+                "execution_id": execution.id,
+                "thread_id": "resume-thread",
+                "turn_id": "interrupted-turn",
+                "status": "interrupted",
+            },
+        }
+        self.store.set_execution_status_with_event(
+            execution.id, ExecutionStatus.INTERRUPTED, receipt,
+            thread_id="resume-thread", turn_id="interrupted-turn",
+        )
+        runtime = InterruptedRuntime()
+        controller = ThirdusController(
+            self.store, runtime, FakeRegistry(Capability("x", "p", "d")), event_rules=[]
+        )
+
+        await controller.start()
+        result = await controller.resume(execution.id, "continue after the interruption")
+        await controller.wait_for_local_tasks()
+
+        current = self.store.get_execution(execution.id)
+        terminal = [event for event in self.store.list_events(execution.id)
+                    if event.method == "execution.terminal"]
+        self.assertEqual(result["status"], "running")
+        self.assertEqual(runtime.resumed, [("resume-thread", "interrupted-turn", "continue after the interruption")])
+        self.assertEqual(current.status, ExecutionStatus.COMPLETED)
+        self.assertEqual(current.turn_id, "resumed-turn")
+        self.assertEqual([(event.turn_id, event.payload["status"]) for event in terminal], [
+            ("interrupted-turn", "interrupted"),
+            ("interrupted-turn", "interrupted"),
+            ("resumed-turn", "completed"),
+        ])
+        await controller.stop()
+
+    async def test_resuming_after_legacy_recoverable_receipt_preserves_and_reconciles_it(self) -> None:
+        class LegacyReceiptRuntime(FakeRuntime):
+            async def start(self) -> dict[str, str]:
+                return {"auth_mode": "chatgpt"}
+
+            async def inspect_thread(self, thread_id: str) -> dict[str, object]:
+                self.inspected.append(thread_id)
+                return {
+                    "status": "idle",
+                    "turns": [{"id": "legacy-turn", "status": "interrupted"}],
+                    "events": [],
+                }
+
+            async def resume_thread(self, thread_id: str, _cwd: Path, prompt: str, _capability=None) -> RuntimeTurn:
+                return RuntimeTurn(thread_id, "continued-turn", prompt)
+
+            async def stream(self, turn: RuntimeTurn):
+                yield {
+                    "thread_id": turn.thread_id,
+                    "turn_id": turn.turn_id,
+                    "sequence": 1,
+                    "method": "turn/completed",
+                    "source": "sdk_stream",
+                    "payload": {"turn": {"status": "completed"}},
+                }
+
+        objective = self.store.create_objective("request", ["criterion"], str(self.workspace))
+        execution = self.store.create_execution(objective.id, str(self.workspace), None)
+        self.store.set_execution_runtime(execution.id, "legacy-thread", "legacy-turn")
+        self.store.set_execution_status(execution.id, ExecutionStatus.RECOVERABLE,
+                                        error="TransportClosedError from legacy controller")
+        legacy_receipt = {
+            "execution_id": execution.id,
+            "event_key": f"terminal:{execution.id}:legacy-turn",
+            "thread_id": "legacy-thread",
+            "turn_id": "legacy-turn",
+            "sequence": 0,
+            "method": "execution.terminal",
+            "source": "controller_receipt",
+            "payload": {
+                "execution_id": execution.id,
+                "thread_id": "legacy-thread",
+                "turn_id": "legacy-turn",
+                "status": "recoverable",
+                "error": "TransportClosedError from legacy controller",
+            },
+        }
+        self.store.append_event(legacy_receipt)
+        runtime = LegacyReceiptRuntime()
+        controller = ThirdusController(
+            self.store, runtime, FakeRegistry(Capability("x", "p", "d")), event_rules=[]
+        )
+
+        await controller.start()
+        reconciled = self.store.get_execution(execution.id)
+        legacy_event = next(event for event in self.store.list_events(execution.id)
+                            if event.method == "execution.terminal"
+                            and event.payload.get("status") == "recoverable")
+        self.assertEqual(reconciled.status, ExecutionStatus.INTERRUPTED)
+        self.assertEqual(legacy_event.payload["status"], "recoverable")
+
+        result = await controller.resume(execution.id, "continue after exact reconciliation")
+        await controller.wait_for_local_tasks()
+
+        current = self.store.get_execution(execution.id)
+        events = self.store.list_events(execution.id)
+        reconciled_event = next(event for event in events
+                                if event.method == "execution.recovery_reconciled")
+        terminal = [event for event in events if event.method == "execution.terminal"]
+        self.assertEqual(result["status"], "running")
+        self.assertEqual(current.status, ExecutionStatus.COMPLETED)
+        self.assertEqual(current.turn_id, "continued-turn")
+        self.assertEqual(legacy_event.payload["status"], "recoverable")
+        self.assertEqual(reconciled_event.payload["status"], "interrupted")
+        self.assertEqual([(event.turn_id, event.payload["status"]) for event in terminal], [
+            ("legacy-turn", "recoverable"),
+            ("legacy-turn", "interrupted"),
+            ("continued-turn", "completed"),
+        ])
+        await controller.stop()
+
+    async def test_resume_with_incomplete_history_does_not_start_a_new_turn(self) -> None:
+        class PartialResumeRuntime(FakeRuntime):
+            def __init__(self) -> None:
+                super().__init__()
+                self.resume_calls: list[str] = []
+
+            async def start(self) -> dict[str, str]:
+                return {"auth_mode": "chatgpt"}
+
+            async def inspect_thread(self, thread_id: str) -> dict[str, object]:
+                self.inspected.append(thread_id)
+                return {
+                    "status": "idle",
+                    "turns": [{"id": "unverified-newest-turn", "status": "interrupted"}],
+                    "events": [],
+                    "coverage": {"turn_history": "partial"},
+                }
+
+            async def resume_thread(self, thread_id: str, _cwd: Path, _prompt: str, _capability=None) -> RuntimeTurn:
+                self.resume_calls.append(thread_id)
+                raise AssertionError("incomplete history must defer resume")
+
+        runtime = PartialResumeRuntime()
+        controller = ThirdusController(
+            self.store, runtime, FakeRegistry(Capability("x", "p", "d")), event_rules=[]
+        )
+        await controller.start()
+        objective = self.store.create_objective("request", ["criterion"], str(self.workspace))
+        execution = self.store.create_execution(objective.id, str(self.workspace), None)
+        self.store.set_execution_runtime(execution.id, "resume-thread", "persisted-turn")
+        self.store.set_execution_status(execution.id, ExecutionStatus.INTERRUPTED)
+
+        result = await controller.resume(execution.id, "continue only if history is complete")
+
+        current = self.store.get_execution(execution.id)
+        deferred = [event for event in self.store.list_events(execution.id)
+                    if event.method == "execution.resume_deferred"]
+        self.assertEqual(result["status"], "recoverable")
+        self.assertEqual(current.status, ExecutionStatus.RECOVERABLE)
+        self.assertEqual(current.turn_id, "persisted-turn")
+        self.assertEqual(runtime.resume_calls, [])
+        self.assertEqual(len(deferred), 1)
+        self.assertIn("incomplete", deferred[0].payload["reason"])
+        await controller.stop()
+
+    async def test_resuming_execution_reactivates_its_objective_atomically(self) -> None:
+        class GatedResumeRuntime(FakeRuntime):
+            def __init__(self) -> None:
+                super().__init__()
+                self.finish = asyncio.Event()
+
+            async def start(self) -> dict[str, str]:
+                return {"auth_mode": "chatgpt"}
+
+            async def inspect_thread(self, thread_id: str) -> dict[str, object]:
+                self.inspected.append(thread_id)
+                return {
+                    "status": "idle",
+                    "turns": [{"id": "old-turn", "status": "interrupted"}],
+                    "events": [],
+                }
+
+            async def resume_thread(self, thread_id: str, _cwd: Path, _prompt: str, _capability=None) -> RuntimeTurn:
+                return RuntimeTurn(thread_id, "active-turn", None)
+
+            async def stream(self, turn: RuntimeTurn):
+                await self.finish.wait()
+                yield {
+                    "thread_id": turn.thread_id,
+                    "turn_id": turn.turn_id,
+                    "sequence": 1,
+                    "method": "turn/completed",
+                    "source": "sdk_stream",
+                    "payload": {"turn": {"status": "completed"}},
+                }
+
+        runtime = GatedResumeRuntime()
+        controller = ThirdusController(
+            self.store, runtime, FakeRegistry(Capability("x", "p", "d")), event_rules=[]
+        )
+        await controller.start()
+        objective = self.store.create_objective("request", ["criterion"], str(self.workspace))
+        execution = self.store.create_execution(objective.id, str(self.workspace), None)
+        self.store.set_execution_runtime(execution.id, "resume-thread", "old-turn")
+        self.store.set_execution_status(execution.id, ExecutionStatus.INTERRUPTED)
+        self.store.set_objective_status(objective.id, ObjectiveStatus.INTERRUPTED)
+
+        result = await controller.resume(execution.id, "resume the same approved work")
+
+        current = self.store.get_execution(execution.id)
+        self.assertEqual(result["status"], "running")
+        self.assertEqual(current.status, ExecutionStatus.RUNNING)
+        self.assertEqual(self.store.get_objective(objective.id).status, ObjectiveStatus.ACTIVE)
+        runtime.finish.set()
+        await controller.wait_for_local_tasks()
+        self.assertEqual(self.store.get_objective(objective.id).status, ObjectiveStatus.COMPLETED)
+        await controller.stop()
+
+    async def test_transport_close_without_terminal_receipt_stays_recoverable(self) -> None:
+        class ClosingRuntime(GatedRuntime):
+            async def stream(self, _turn: RuntimeTurn):
+                raise OSError("transport closed before terminal receipt")
+                yield  # pragma: no cover
+
+        controller = ThirdusController(
+            self.store, ClosingRuntime(), FakeRegistry(Capability("x", "p", "d")), event_rules=[]
+        )
+        controller.auth = {"auth_mode": "chatgpt"}
+        receipt = await controller.commission("request", [], self.workspace)
+        await controller.wait_for_local_tasks()
+
+        self.assertEqual(self.store.get_execution(receipt["execution_id"]).status, ExecutionStatus.RECOVERABLE)
+        methods = [event.method for event in self.store.list_events(receipt["execution_id"])]
+        self.assertIn("execution.recoverable", methods)
+        self.assertNotIn("execution.terminal", methods)
+        await controller.stop()
+
+    async def test_resume_cli_reports_persisted_state_after_wait(self) -> None:
+        from unittest.mock import patch
+        from imperium_thirdus.cli import _run
+
+        objective = self.store.create_objective("request", ["criterion"], str(self.workspace))
+        execution = self.store.create_execution(objective.id, str(self.workspace), None)
+
+        class ResumedController:
+            def __init__(self) -> None:
+                self.store = StateStore(self.store_path)
+                self._tasks: dict[str, asyncio.Task[object]] = {}
+
+            async def start(self) -> None:
+                return None
+
+            async def resume(self, _execution_id: str, _continuation: str) -> dict[str, str]:
+                self.store.set_execution_runtime(execution.id, "resume-thread", "actual-resume-turn")
+                self.store.set_execution_status(execution.id, ExecutionStatus.COMPLETED, result="resumed result")
+                return {"execution_id": execution.id, "status": "running", "turn_id": "actual-resume-turn"}
+
+            async def wait_for_local_tasks(self) -> None:
+                return None
+
+            async def stop(self) -> None:
+                return None
+
+        ResumedController.store_path = self.store.database
+        controller = ResumedController()
+        args = build_parser().parse_args([
+            "--data-dir", str(self.root), "resume-execution", execution.id, "continue safely"
+        ])
+        output = StringIO()
+        with patch("imperium_thirdus.cli._controller", return_value=controller), redirect_stdout(output):
+            await _run(args)
+
+        reported = json.loads(output.getvalue())
+        self.assertEqual(reported["status"], "completed")
+        self.assertEqual(reported["turn_id"], "actual-resume-turn")
+        self.assertEqual(reported["result"], "resumed result")
+
     async def test_controller_recovery_does_not_repeat_an_active_turn(self) -> None:
         class StartedRuntime(FakeRuntime):
             async def start(self) -> dict[str, str]:
@@ -659,6 +1201,121 @@ class IsolationAndDispatchTests(unittest.IsolatedAsyncioTestCase):
                 f"{stderr.decode('utf-8', errors='replace')}",
             )
 
+    async def test_separate_cli_routes_message_and_interrupt_to_live_owner(self) -> None:
+        database = self.root / "state.sqlite3"
+        ready = self.root / "live-control-ready.json"
+        owner_script = textwrap.dedent("""
+            import asyncio, json, sys
+            from pathlib import Path
+            from imperium_thirdus.controller import ThirdusController
+            from imperium_thirdus.domain import ExecutionStatus
+            from imperium_thirdus.store import StateStore
+
+            class Runtime:
+                def __init__(self, root):
+                    self.root = Path(root)
+                    self.release = asyncio.Event()
+                async def start(self): return {"auth_mode": "chatgpt"}
+                async def close(self): pass
+                async def inspect_thread(self, thread_id):
+                    return {"status": "loaded", "turns": [], "events": []}
+                async def message(self, thread_id, turn_id, text):
+                    (self.root / "owner-message.json").write_text(json.dumps({
+                        "thread_id": thread_id, "turn_id": turn_id, "text": text
+                    }), encoding="utf-8")
+                async def interrupt(self, thread_id, turn_id):
+                    (self.root / "owner-interrupt.json").write_text(json.dumps({
+                        "thread_id": thread_id, "turn_id": turn_id
+                    }), encoding="utf-8")
+                    self.release.set()
+
+            class Registry:
+                async def select(self, *args): raise AssertionError("unexpected capability discovery")
+
+            async def main():
+                database = Path(sys.argv[1])
+                root = database.parent
+                store = StateStore(database)
+                runtime = Runtime(root)
+                controller = ThirdusController(store, runtime, Registry(), event_rules=[])
+                await controller.start()
+                objective = store.create_objective("bounded live control", [], str(root))
+                execution = store.create_execution(objective.id, str(root), None)
+                store.set_execution_runtime(
+                    execution.id, "live-thread", "live-turn",
+                    controller_session_id=controller._session_id,
+                )
+                async def hold():
+                    await runtime.release.wait()
+                    store.set_execution_status(execution.id, ExecutionStatus.INTERRUPTED)
+                controller._spawn(execution.id, hold())
+                Path(sys.argv[2]).write_text(json.dumps({
+                    "execution_id": execution.id,
+                    "thread_id": "live-thread",
+                    "turn_id": "live-turn",
+                }), encoding="utf-8")
+                await controller.wait_for_local_tasks()
+                await controller.stop()
+
+            asyncio.run(main())
+        """)
+        repo_root = Path(__file__).resolve().parents[1]
+        cli = Path(sys.executable).with_name("imperium-thirdus.exe")
+        owner = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", owner_script, str(database), str(ready),
+            cwd=repo_root, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            deadline = time.monotonic() + 12
+            while not ready.exists() and owner.returncode is None and time.monotonic() < deadline:
+                await asyncio.sleep(0.025)
+            self.assertTrue(ready.exists(), "SDK owner subprocess did not register its execution")
+            identity = json.loads(ready.read_text(encoding="utf-8"))
+
+            async def cli_call(*arguments: str) -> dict[str, object]:
+                process = await asyncio.create_subprocess_exec(
+                    str(cli), "--data-dir", str(self.root), *arguments,
+                    cwd=repo_root, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                )
+                stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=15)
+                self.assertEqual(process.returncode, 0, stderr.decode("utf-8", errors="replace"))
+                return json.loads(stdout.decode("utf-8"))
+
+            message = await cli_call(
+                "message-execution", identity["execution_id"], "targeted from process B"
+            )
+            self.assertEqual(message["status"], "delivered")
+            self.assertEqual(message["thread_id"], identity["thread_id"])
+            self.assertEqual(message["turn_id"], identity["turn_id"])
+            owner_message = json.loads((self.root / "owner-message.json").read_text(encoding="utf-8"))
+            self.assertEqual(owner_message["text"], "targeted from process B")
+
+            interrupt = await cli_call("interrupt-execution", identity["execution_id"])
+            self.assertEqual(interrupt["status"], "delivered")
+            self.assertEqual(interrupt["result"]["status"], "interrupt_requested")
+            self.assertEqual(
+                json.loads((self.root / "owner-interrupt.json").read_text(encoding="utf-8")),
+                {"thread_id": identity["thread_id"], "turn_id": identity["turn_id"]},
+            )
+
+            stdout, stderr = await asyncio.wait_for(owner.communicate(), timeout=15)
+            self.assertEqual(
+                owner.returncode, 0,
+                f"owner failed: {stdout.decode('utf-8', errors='replace')}\n"
+                f"{stderr.decode('utf-8', errors='replace')}",
+            )
+            final_store = StateStore(database)
+            self.assertEqual(
+                final_store.get_execution(identity["execution_id"]).status, ExecutionStatus.INTERRUPTED
+            )
+            methods = [event.method for event in final_store.list_events(identity["execution_id"])]
+            self.assertIn("execution.user_message", methods)
+            self.assertIn("execution.interrupt_requested", methods)
+        finally:
+            if owner.returncode is None:
+                owner.kill()
+                await owner.communicate()
+
     async def test_independent_processes_cannot_resume_one_execution_twice(self) -> None:
         database = self.root / "resume-cross-process.sqlite3"
         gate = self.root / "resume-gate"
@@ -685,7 +1342,11 @@ class IsolationAndDispatchTests(unittest.IsolatedAsyncioTestCase):
                     deadline = asyncio.get_running_loop().time() + 10
                     while not release.exists() and asyncio.get_running_loop().time() < deadline:
                         await asyncio.sleep(0.01)
-                    return {"status": "loaded", "turns": [], "events": []}
+                    return {
+                        "status": "loaded",
+                        "turns": [{"id": "old-turn", "status": "interrupted"}],
+                        "events": [],
+                    }
                 async def resume_thread(self, thread_id, workspace, continuation):
                     (gate / f"resumed-{role}").touch()
                     return RuntimeTurn(thread_id, f"turn-{role}", None)
@@ -790,8 +1451,11 @@ class IsolationAndDispatchTests(unittest.IsolatedAsyncioTestCase):
                     deadline = asyncio.get_running_loop().time() + 10
                     while not release.exists() and asyncio.get_running_loop().time() < deadline:
                         await asyncio.sleep(0.01)
-                    turns = ([{"id": "persisted-turn", "status": "completed"}]
-                             if role == "recovery" else [])
+                    turns = (
+                        [{"id": "persisted-turn", "status": "completed"}]
+                        if role == "recovery" else
+                        [{"id": "later-turn", "status": "interrupted"}]
+                    )
                     return {"status": "loaded", "turns": turns, "events": []}
                 async def resume_thread(self, thread_id, workspace, continuation):
                     (gate / "resumed-probe").touch()
@@ -895,8 +1559,11 @@ class IsolationAndDispatchTests(unittest.IsolatedAsyncioTestCase):
                         deadline = asyncio.get_running_loop().time() + 10
                         while not release_recovery.exists() and asyncio.get_running_loop().time() < deadline:
                             await asyncio.sleep(0.01)
-                    turns = ([{"id": "persisted-turn", "status": "completed"}]
-                             if role == "recovery" else [])
+                    turns = (
+                        [{"id": "persisted-turn", "status": "completed"}]
+                        if role == "recovery" else
+                        [{"id": "later-turn", "status": "interrupted"}]
+                    )
                     return {"status": "loaded", "turns": turns, "events": []}
                 async def resume_thread(self, thread_id, workspace, continuation):
                     (gate / "resumed-probe").touch()
@@ -944,7 +1611,14 @@ class IsolationAndDispatchTests(unittest.IsolatedAsyncioTestCase):
             deadline = time.monotonic() + 12
             while not (gate / "probe-streaming").exists() and probe.returncode is None and time.monotonic() < deadline:
                 await asyncio.sleep(0.025)
-            self.assertTrue((gate / "probe-streaming").exists(), "probe did not resume later execution")
+            if not (gate / "probe-streaming").exists():
+                release_probe.touch()
+                probe_out, probe_err = await asyncio.wait_for(probe.communicate(), timeout=15)
+                self.fail(
+                    "probe did not resume later execution: "
+                    f"{probe_out.decode('utf-8', errors='replace')}\n"
+                    f"{probe_err.decode('utf-8', errors='replace')}"
+                )
             self.assertEqual(seed.get_execution(later.id).status, ExecutionStatus.RUNNING)
             release_recovery.touch()
             recovery_out, recovery_err = await asyncio.wait_for(recovery.communicate(), timeout=15)
@@ -1449,7 +2123,7 @@ class CliPackageTests(unittest.TestCase):
         self.assertEqual(names, {
             "status", "list-capabilities", "list-objectives", "get-objective", "commission",
             "authorize-investigation", "message-execution", "resolve-decision", "interrupt-execution",
-            "resume-execution", "get-evidence", "replay-dispatches", "purge-obsolete",
+            "resume-execution", "get-evidence", "get-control-request", "replay-dispatches", "purge-obsolete",
         })
 
     def test_status_controller_uses_read_only_state_store(self) -> None:

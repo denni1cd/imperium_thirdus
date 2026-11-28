@@ -84,6 +84,7 @@ class StateStore:
                     kind TEXT NOT NULL DEFAULT 'objective',
                     thread_id TEXT UNIQUE,
                     turn_id TEXT,
+                    controller_session_id TEXT REFERENCES controller_sessions(session_id) ON DELETE SET NULL,
                     capability_id TEXT,
                     workspace TEXT NOT NULL,
                     status TEXT NOT NULL,
@@ -154,12 +155,36 @@ class StateStore:
                     operation TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS control_requests (
+                    request_id TEXT PRIMARY KEY,
+                    execution_id TEXT NOT NULL REFERENCES executions(id) ON DELETE CASCADE,
+                    owner_session_id TEXT NOT NULL,
+                    action TEXT NOT NULL CHECK(action IN ('message', 'interrupt')),
+                    thread_id TEXT NOT NULL,
+                    turn_id TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK(status IN ('pending', 'claimed', 'delivered', 'failed', 'ambiguous')),
+                    result_json TEXT,
+                    error TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS control_requests_owner_status_idx
+                    ON control_requests(owner_session_id, status, created_at);
                 """
             )
             columns = {
                 row["name"] for row in db.execute("PRAGMA table_info(objectives)").fetchall()
             }
             db.execute("BEGIN IMMEDIATE")
+            execution_columns = {
+                row["name"] for row in db.execute("PRAGMA table_info(executions)").fetchall()
+            }
+            if "controller_session_id" not in execution_columns:
+                db.execute(
+                    "ALTER TABLE executions ADD COLUMN controller_session_id TEXT "
+                    "REFERENCES controller_sessions(session_id) ON DELETE SET NULL"
+                )
             if "investigation_authorized" not in columns:
                 db.execute(
                     "ALTER TABLE objectives ADD COLUMN investigation_authorized INTEGER NOT NULL DEFAULT 0"
@@ -186,7 +211,7 @@ class StateStore:
                 db.execute("ALTER TABLE objectives DROP COLUMN contract_id")
             if "contract_approved" in columns:
                 db.execute("ALTER TABLE objectives DROP COLUMN contract_approved")
-            db.execute("PRAGMA user_version = 2")
+            db.execute("PRAGMA user_version = 3")
 
     def create_objective(
         self,
@@ -265,12 +290,33 @@ class StateStore:
             )
         return self.get_objective(objective_id), self.get_execution(execution_id)
 
-    def set_execution_runtime(self, execution_id: str, thread_id: str, turn_id: str | None) -> None:
+    def set_execution_runtime(
+        self,
+        execution_id: str,
+        thread_id: str,
+        turn_id: str | None,
+        *,
+        controller_session_id: str | None = None,
+    ) -> None:
         with self._lock, self._connect() as db:
             now = _now()
+            updated = db.execute(
+                """UPDATE executions SET thread_id=?, turn_id=?, status=?, error=NULL, result=NULL,
+                   completed_at=NULL, controller_session_id=COALESCE(?, controller_session_id),
+                   started_at=COALESCE(started_at, ?) WHERE id=?""",
+                (thread_id, turn_id, ExecutionStatus.RUNNING.value,
+                 controller_session_id, now, execution_id),
+            )
+            if updated.rowcount != 1:
+                raise KeyError(f"Unknown execution {execution_id}")
             db.execute(
-                "UPDATE executions SET thread_id=?, turn_id=?, status=?, started_at=COALESCE(started_at, ?) WHERE id=?",
-                (thread_id, turn_id, ExecutionStatus.RUNNING.value, now, execution_id),
+                """UPDATE objectives SET status=CASE
+                       WHEN EXISTS (SELECT 1 FROM decisions
+                                    WHERE decisions.objective_id=objectives.id
+                                      AND decisions.resolved_at IS NULL)
+                       THEN ? ELSE ? END,
+                   updated_at=? WHERE id=(SELECT objective_id FROM executions WHERE id=?)""",
+                (ObjectiveStatus.NEEDS_DECISION.value, ObjectiveStatus.ACTIVE.value, now, execution_id),
             )
             db.execute(
                 "UPDATE dispatches SET status='running', error=NULL, updated_at=? WHERE target_execution_id=?",
@@ -288,6 +334,7 @@ class StateStore:
         *,
         result: str | None = None,
         error: str | None = None,
+        replace_result: bool = False,
         dispatch_key: str | None = None,
         dispatch_status: str | None = None,
     ) -> None:
@@ -297,6 +344,7 @@ class StateStore:
             self._set_execution_status_in_transaction(
                 db, execution_id, status, result=result, error=error,
                 dispatch_key=dispatch_key, dispatch_status=dispatch_status,
+                replace_result=replace_result,
             )
 
     def set_execution_status_with_event(
@@ -305,8 +353,11 @@ class StateStore:
         status: ExecutionStatus,
         event: dict[str, Any],
         *,
+        thread_id: str | None = None,
+        turn_id: str | None = None,
         result: str | None = None,
         error: str | None = None,
+        replace_result: bool = False,
         dispatch_key: str | None = None,
         dispatch_status: str | None = None,
     ) -> ExecutionEvent:
@@ -316,9 +367,42 @@ class StateStore:
         if (dispatch_key is None) != (dispatch_status is None):
             raise ValueError("dispatch_key and dispatch_status must be supplied together")
         with self._lock, self._connect() as db:
+            event_key = event.get("event_key")
+            if event.get("method") == "execution.terminal" and event_key:
+                existing = db.execute(
+                    "SELECT * FROM events WHERE execution_id=? AND event_key=?",
+                    (execution_id, event_key),
+                ).fetchone()
+                if existing is not None:
+                    persisted = self._event(existing)
+                    old_payload = persisted.payload
+                    new_payload = event.get("payload", {})
+                    same_terminal_outcome = (
+                        persisted.method == "execution.terminal"
+                        and persisted.thread_id == event.get("thread_id")
+                        and persisted.turn_id == event.get("turn_id")
+                        and old_payload.get("execution_id") == execution_id
+                        and old_payload.get("thread_id") == persisted.thread_id
+                        and old_payload.get("turn_id") == persisted.turn_id
+                        and old_payload.get("status") == status.value
+                        and new_payload.get("execution_id") == execution_id
+                        and new_payload.get("thread_id") == event.get("thread_id")
+                        and new_payload.get("turn_id") == event.get("turn_id")
+                        and new_payload.get("status") == status.value
+                    )
+                    if same_terminal_outcome:
+                        self._set_execution_status_in_transaction(
+                            db, execution_id, status, result=result, error=error,
+                            dispatch_key=dispatch_key, dispatch_status=dispatch_status,
+                            thread_id=thread_id, turn_id=turn_id,
+                            replace_result=replace_result,
+                        )
+                        return persisted
             self._set_execution_status_in_transaction(
                 db, execution_id, status, result=result, error=error,
                 dispatch_key=dispatch_key, dispatch_status=dispatch_status,
+                thread_id=thread_id, turn_id=turn_id,
+                replace_result=replace_result,
             )
             return self._append_event_in_transaction(db, event)
 
@@ -332,6 +416,9 @@ class StateStore:
         error: str | None,
         dispatch_key: str | None,
         dispatch_status: str | None,
+        thread_id: str | None = None,
+        turn_id: str | None = None,
+        replace_result: bool = False,
     ) -> None:
         terminal = status in {
             ExecutionStatus.COMPLETED,
@@ -342,10 +429,13 @@ class StateStore:
         if row is None:
             raise KeyError(f"Unknown execution {execution_id}")
         db.execute(
-            """UPDATE executions SET status=?, result=COALESCE(?, result), error=?,
+            """UPDATE executions SET status=?,
+               result=CASE WHEN ? THEN ? ELSE COALESCE(?, result) END, error=?,
+               thread_id=COALESCE(?, thread_id), turn_id=COALESCE(?, turn_id),
                completed_at=CASE WHEN ? THEN COALESCE(completed_at, ?) ELSE completed_at END
                WHERE id=?""",
-            (status.value, result, error, int(terminal), _now(), execution_id),
+            (status.value, int(replace_result), result, result, error, thread_id, turn_id,
+             int(terminal), _now(), execution_id),
         )
         db.execute("UPDATE objectives SET updated_at=? WHERE id=?", (_now(), row["objective_id"]))
         if dispatch_key is not None and dispatch_status is not None:
@@ -487,10 +577,25 @@ class StateStore:
             if session is None:
                 raise RuntimeError("Controller must be started before resuming an execution")
             execution = db.execute(
-                "SELECT status FROM executions WHERE id=?", (execution_id,)
+                "SELECT status, controller_session_id FROM executions WHERE id=?", (execution_id,)
             ).fetchone()
             if execution is None:
                 raise KeyError(f"Unknown execution {execution_id}")
+            owner_id = execution["controller_session_id"]
+            if owner_id and owner_id != session_id:
+                owner = db.execute(
+                    "SELECT process_id FROM controller_sessions WHERE session_id=?", (owner_id,)
+                ).fetchone()
+                if owner and self._process_is_alive(int(owner["process_id"])):
+                    return False
+                self._settle_control_requests_for_dead_owner(
+                    db, owner_id,
+                    "Controller owner exited; requests were not replayed during resume.",
+                )
+                db.execute(
+                    "UPDATE executions SET controller_session_id=NULL WHERE id=?",
+                    (execution_id,),
+                )
             if expected_status is not None and execution["status"] != expected_status.value:
                 return False
             if execution["status"] not in {status.value for status in eligible_statuses}:
@@ -621,6 +726,7 @@ class StateStore:
             status=ExecutionStatus(row["status"]), started_at=row["started_at"],
             completed_at=row["completed_at"], result=row["result"], error=row["error"],
             parent_execution_id=row["parent_execution_id"], kind=row["kind"],
+            controller_session_id=row["controller_session_id"],
         )
 
     @staticmethod
@@ -826,6 +932,155 @@ class StateStore:
             return False
         return True
 
+    def controller_session_is_alive(self, session_id: str | None) -> bool:
+        if not session_id:
+            return False
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT process_id FROM controller_sessions WHERE session_id=?", (session_id,)
+            ).fetchone()
+        return bool(row and self._process_is_alive(int(row["process_id"])))
+
+    def retire_dead_controller_session(self, session_id: str, reason: str) -> bool:
+        """Remove a confirmed-dead owner and settle its undelivered control requests."""
+        with self._lock, self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT process_id FROM controller_sessions WHERE session_id=?", (session_id,)
+            ).fetchone()
+            if row is None:
+                return True
+            if self._process_is_alive(int(row["process_id"])):
+                return False
+            self._settle_control_requests_for_dead_owner(db, session_id, reason)
+            db.execute("DELETE FROM controller_sessions WHERE session_id=?", (session_id,))
+            return True
+
+    @staticmethod
+    def _settle_control_requests_for_dead_owner(
+        db: sqlite3.Connection, session_id: str, reason: str
+    ) -> None:
+        db.execute(
+            """UPDATE control_requests
+               SET status=CASE WHEN status='claimed' THEN 'ambiguous' ELSE 'failed' END,
+                   error=?, updated_at=?
+               WHERE owner_session_id=? AND status IN ('pending','claimed')""",
+            (reason, _now(), session_id),
+        )
+
+    def enqueue_control_request(
+        self, execution_id: str, action: str, payload: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        if action not in {"message", "interrupt"}:
+            raise ValueError(f"Unsupported controller request action: {action}")
+        payload = payload or {}
+        request_id = f"req-{uuid.uuid4().hex[:16]}"
+        with self._lock, self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            execution = db.execute(
+                "SELECT status, thread_id, turn_id, controller_session_id FROM executions WHERE id=?",
+                (execution_id,),
+            ).fetchone()
+            if execution is None:
+                raise KeyError(f"Unknown execution {execution_id}")
+            if execution["status"] != ExecutionStatus.RUNNING.value:
+                raise RuntimeError(f"Execution {execution_id} is not actively running")
+            if not execution["thread_id"] or not execution["turn_id"]:
+                raise RuntimeError(f"Execution {execution_id} has no current thread/turn to control")
+            owner_id = execution["controller_session_id"]
+            owner = db.execute(
+                "SELECT process_id FROM controller_sessions WHERE session_id=?", (owner_id,)
+            ).fetchone() if owner_id else None
+            if owner is None or not self._process_is_alive(int(owner["process_id"])):
+                if owner_id:
+                    self._settle_control_requests_for_dead_owner(
+                        db, owner_id, "The controller process exited before the request was delivered."
+                    )
+                raise RuntimeError(
+                    f"Execution {execution_id} has no live SDK-owning controller; reconcile or resume it first"
+                )
+            now = _now()
+            db.execute(
+                """INSERT INTO control_requests
+                   (request_id, execution_id, owner_session_id, action, thread_id, turn_id,
+                    payload_json, status, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)""",
+                (request_id, execution_id, owner_id, action, execution["thread_id"],
+                 execution["turn_id"], _json(payload), now, now),
+            )
+            row = db.execute(
+                "SELECT * FROM control_requests WHERE request_id=?", (request_id,)
+            ).fetchone()
+        return self._control_request(row)
+
+    def claim_control_requests(self, owner_session_id: str) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            rows = db.execute(
+                """SELECT * FROM control_requests WHERE owner_session_id=? AND status='pending'
+                   ORDER BY created_at, request_id""",
+                (owner_session_id,),
+            ).fetchall()
+            claimed: list[dict[str, Any]] = []
+            for row in rows:
+                changed = db.execute(
+                    "UPDATE control_requests SET status='claimed', updated_at=? "
+                    "WHERE request_id=? AND status='pending'",
+                    (_now(), row["request_id"]),
+                ).rowcount
+                if changed:
+                    current = db.execute(
+                        "SELECT * FROM control_requests WHERE request_id=?", (row["request_id"],)
+                    ).fetchone()
+                    claimed.append(self._control_request(current))
+            return claimed
+
+    def complete_control_request(
+        self,
+        request_id: str,
+        status: str,
+        *,
+        result: dict[str, Any] | None = None,
+        error: str | None = None,
+    ) -> None:
+        if status not in {"delivered", "failed", "ambiguous"}:
+            raise ValueError(f"Invalid controller request completion status: {status}")
+        with self._lock, self._connect() as db:
+            changed = db.execute(
+                """UPDATE control_requests SET status=?, result_json=?, error=?, updated_at=?
+                   WHERE request_id=? AND status='claimed'""",
+                (status, _json(result) if result is not None else None, error,
+                 _now(), request_id),
+            ).rowcount
+            if changed != 1:
+                raise RuntimeError(f"Controller request {request_id} is no longer claimed")
+
+    def get_control_request(self, request_id: str) -> dict[str, Any]:
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT * FROM control_requests WHERE request_id=?", (request_id,)
+            ).fetchone()
+        if row is None:
+            raise KeyError(f"Unknown controller request {request_id}")
+        return self._control_request(row)
+
+    @staticmethod
+    def _control_request(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "request_id": row["request_id"],
+            "execution_id": row["execution_id"],
+            "owner_session_id": row["owner_session_id"],
+            "action": row["action"],
+            "thread_id": row["thread_id"],
+            "turn_id": row["turn_id"],
+            "payload": json.loads(row["payload_json"]),
+            "status": row["status"],
+            "result": json.loads(row["result_json"]) if row["result_json"] else None,
+            "error": row["error"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
     def register_controller_session(self, session_id: str, process_id: int) -> bool:
         """Register this process and report whether it may reconcile shared executions."""
         with self._lock, self._connect() as db:
@@ -842,6 +1097,10 @@ class StateStore:
                 if self._process_is_alive(existing_pid):
                     live_controller_session = True
                 else:
+                    self._settle_control_requests_for_dead_owner(
+                        db, existing_id,
+                        "Controller owner exited before acknowledging this request; claimed actions are ambiguous.",
+                    )
                     db.execute("DELETE FROM controller_sessions WHERE session_id=?", (existing_id,))
             db.execute(
                 "INSERT OR REPLACE INTO controller_sessions(session_id, process_id, created_at) VALUES (?, ?, ?)",
@@ -851,6 +1110,9 @@ class StateStore:
 
     def unregister_controller_session(self, session_id: str) -> None:
         with self._lock, self._connect() as db:
+            self._settle_control_requests_for_dead_owner(
+                db, session_id, "Controller owner stopped before delivering this request."
+            )
             db.execute("DELETE FROM controller_sessions WHERE session_id=?", (session_id,))
 
     def list_dispatches(self, objective_id: str) -> list[dict[str, Any]]:

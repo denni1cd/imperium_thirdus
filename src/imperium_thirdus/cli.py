@@ -61,6 +61,11 @@ def build_parser() -> argparse.ArgumentParser:
     commission.add_argument("--requirement", action="append", default=[])
     commission.add_argument("--workspace", type=Path, required=True)
     commission.add_argument("--capability-id")
+    commission.add_argument(
+        "--assignment",
+        dest="delegate_assignment",
+        help="Complete task brief for a selected capability; kept separate from the original objective.",
+    )
     commission.add_argument("--strategy")
     commission.add_argument("--investigate-on-completion", action="store_true")
 
@@ -90,6 +95,11 @@ def build_parser() -> argparse.ArgumentParser:
     evidence.add_argument("execution_id")
     evidence.add_argument("--after-id", type=int, default=0)
     evidence.add_argument("--limit", type=int, default=100)
+
+    control_request = commands.add_parser(
+        "get-control-request", help="Inspect the durable outcome of a cross-process message or interrupt."
+    )
+    control_request.add_argument("request_id")
 
     replay = commands.add_parser("replay-dispatches", help="Replay eligible idempotent event dispatches.")
     replay.add_argument("objective_id", nargs="?")
@@ -125,6 +135,56 @@ async def _status(controller: ThirdusController) -> dict[str, Any]:
     }
 
 
+async def _route_live_control_request(
+    controller: ThirdusController, args: argparse.Namespace
+) -> dict[str, Any] | None:
+    if args.command not in {"message-execution", "interrupt-execution"}:
+        return None
+    execution = controller.store.get_execution(args.execution_id)
+    if execution.status.value != "running":
+        return None
+    action = "message" if args.command == "message-execution" else "interrupt"
+    payload = (
+        {"text": args.text, "decision": bool(args.decision)}
+        if action == "message" else {}
+    )
+    request = controller.store.enqueue_control_request(execution.id, action, payload)
+    owner_id = request["owner_session_id"]
+    deadline = asyncio.get_running_loop().time() + 60
+    while True:
+        current = controller.store.get_control_request(request["request_id"])
+        if current["status"] in {"delivered", "failed", "ambiguous"}:
+            return {
+                "execution_id": execution.id,
+                "request_id": current["request_id"],
+                "owner_session_id": owner_id,
+                "action": action,
+                "thread_id": current["thread_id"],
+                "turn_id": current["turn_id"],
+                "status": current["status"],
+                "result": current["result"],
+                "error": current["error"],
+            }
+        if not controller.store.controller_session_is_alive(owner_id):
+            controller.store.retire_dead_controller_session(
+                owner_id,
+                "Controller owner exited before acknowledging this request; claimed actions are ambiguous.",
+            )
+            continue
+        if asyncio.get_running_loop().time() >= deadline:
+            return {
+                "execution_id": execution.id,
+                "request_id": current["request_id"],
+                "owner_session_id": owner_id,
+                "action": action,
+                "thread_id": current["thread_id"],
+                "turn_id": current["turn_id"],
+                "status": current["status"],
+                "error": "The request is still pending; use get-control-request with this request_id. Do not submit it again.",
+            }
+        await asyncio.sleep(0.05)
+
+
 async def _run(args: argparse.Namespace) -> None:
     controller = _controller(
         args.data_dir.expanduser().resolve(), read_only=args.command == "status"
@@ -150,6 +210,14 @@ async def _run(args: argparse.Namespace) -> None:
     if args.command == "get-evidence":
         _print_json(await controller.get_evidence(args.execution_id, after_id=args.after_id, limit=args.limit))
         return
+    if args.command == "get-control-request":
+        _print_json(controller.store.get_control_request(args.request_id))
+        return
+
+    control_receipt = await _route_live_control_request(controller, args)
+    if control_receipt is not None:
+        _print_json(control_receipt)
+        return
 
     await controller.start()
     try:
@@ -160,6 +228,7 @@ async def _run(args: argparse.Namespace) -> None:
                 args.workspace,
                 args.capability_id,
                 args.strategy,
+                delegate_assignment=args.delegate_assignment,
                 investigate_on_completion=args.investigate_on_completion,
             )
             task = controller._tasks.get(receipt["execution_id"])
@@ -181,6 +250,15 @@ async def _run(args: argparse.Namespace) -> None:
             if task is not None:
                 await task
             await controller.wait_for_local_tasks()
+            current = controller.store.get_execution(args.execution_id)
+            result = {
+                **result,
+                "status": current.status.value,
+                "thread_id": current.thread_id,
+                "turn_id": current.turn_id,
+                "result": current.result,
+                "error": current.error,
+            }
             _print_json(result)
         elif args.command == "replay-dispatches":
             outcomes = await controller.replay_pending_dispatches(args.objective_id)

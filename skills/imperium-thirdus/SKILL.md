@@ -24,13 +24,13 @@ Pass `--data-dir $thirdusDataDir` before every subcommand. This uses the user's 
 ## Commissioning
 
 - Discover available native skills for a workspace with `list-capabilities <workspace>` when the Emperor names a capability or wants options. Select only an exact discovered ID.
-- Commission only when the Emperor has requested persistent execution. Supply the original request and concrete requirements without inventing constraints:
+- Commission only when the Emperor has requested persistent execution. Preserve the original request and objective-level requirements without inventing constraints:
 
   ```powershell
   & $thirdus --data-dir $thirdusDataDir commission --original-request "<original request>" --requirement "<acceptance check>" --workspace "<existing directory>"
   ```
 
-- Add one `--requirement` per stated acceptance check. Use `--capability-id` only for an exact discovered skill when selected or justified by the supplied strategy. Pass user-provided `--strategy` only when useful.
+- Add one `--requirement` per objective-level acceptance check. Use `--capability-id` only for an exact discovered skill. When selecting a capability, also provide `--assignment` as that capability's complete task brief, including the deliverable checks it needs; this argument is required for a selected capability. Keep Thirdus orchestration, monitoring, retrieval, and objective-level acceptance duties in the controller request, not the worker assignment. Let the selected skill follow its normal methodology and internal delegation. Do not pass `--strategy` with a selected capability; include only worker-specific guidance in `--assignment`. Use `--strategy` only for direct execution without a selected capability.
 - `--investigate-on-completion` enables configured event routes, but dispatch also requires `authorize-investigation <objective_id>`. This is explicit authorization to read, inspect, safely reproduce, run focused checks, and record findings. It does not grant source-editing, user-configuration, or adoption authority. Never authorize on the Emperor's behalf.
 - The CLI waits for the native execution and returns its objective and execution IDs plus persisted details. Preserve those IDs across conversations.
 
@@ -40,10 +40,11 @@ Invoke each follow-up command with the same prefix, for example `& $thirdus --da
 
 - `list-objectives [--status <status>]` lists persisted objectives. `get-objective <objective_id>` shows status, executions, artifacts, decisions, and dispatches.
 - `get-evidence <execution_id> [--after-id <id>] [--limit <n>]` reads paginated evidence. State any gaps reported by recovery or event records.
-- `message-execution <execution_id> "<text>" [--decision]` sends a clarification to one active execution. Use `--decision` only for an explicit decision from the Emperor.
+- `message-execution <execution_id> "<text>" [--decision]` sends a clarification to one active execution. A separate CLI routes it to the SDK-owning controller through the local SQLite request mailbox. Use `--decision` only for an explicit decision from the Emperor. If the result is pending, use `get-control-request <request_id>`; if ambiguous, inspect evidence before any new action.
 - `resolve-decision <decision_id> "<resolution>"` records the Emperor's stated resolution.
-- `interrupt-execution <execution_id>` interrupts only the selected execution.
-- `resume-execution <execution_id> "<new continuation>"` continues an interrupted or recoverable execution. It never repeats the original prompt.
+- `interrupt-execution <execution_id>` interrupts only the selected execution through its owning controller process.
+- `resume-execution <execution_id> "<new continuation>"` continues an interrupted or recoverable execution, reapplying its selected skill when available. It never repeats the original prompt. It refuses to compete with an active turn or continue from incomplete history; inspect the final persisted status and turn ID it returns.
+- `get-control-request <request_id>` reads the durable outcome of a cross-process message or interrupt.
 - `authorize-investigation <objective_id>` records the Emperor's explicit authorization for event-driven Inquisition review or bounded recovery. `replay-dispatches [objective_id]` retries eligible idempotent routes after authorization or recovery.
 - `purge-obsolete <ISO-8601 UTC cutoff>` removes only safe obsolete terminal records; use it only when the Emperor asks to remove obsolete objectives.
 

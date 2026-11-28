@@ -66,6 +66,7 @@ class Execution:
     error: str | None = None
     parent_execution_id: str | None = None
     kind: str = "objective"
+    controller_session_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
