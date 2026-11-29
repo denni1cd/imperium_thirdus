@@ -136,3 +136,25 @@ The Markdown verdict parser correction was reproduced against the persisted Rule
 ### Fresh independent publication audit
 
 `/root/thirdus_final_publication_audit` performed a fresh read-only audit of the working source, docs, tests and case evidence; it made no changes and launched no objective work. It returned **GO for publishing the owned changes**. It verified the package binding/hash rechecks, bounded package assembly and acceptance drift checks, Markdown-bold verdict parsing plus duplicate/contradiction validation, the 95-test result, and the exact `pending_review`/interrupted CLI state. Its non-blocking resource caveat: `record_review` still calls `_all_events` on the review execution to locate `execution.assignment_prepared`, so unusually large review histories can be materialized there. This is not evidenced as the cause of the App Server active-writer failure and is recorded as residual work rather than silently treated as fixed.
+
+## Fresh authorized review and acceptance — 2026-11-29
+
+The user authorized a new Strategerium review execution under the same objective and unchanged contract, using a fresh Thirdus-owned SDK thread. No existing execution was resumed, taken over, or interrupted.
+
+### Resource preflight and package integrity
+
+Before commissioning, the production `_prepare_review_evidence_package` builder was run against a read-only Thirdus state snapshot in a temporary, automatically cleaned workspace directory. It included all 6 prior executions, 17,765 persisted events, and both current artifacts, including `art-1765cfd78b03`. Predicted package size was 21,844,423 bytes against the 26,214,400-byte cap, leaving 4,369,977 bytes. The preflight artifact and directory were removed; no objective or SDK execution was created by the preflight.
+
+Thirdus then generated package artifact `art-4467b99cb4a4` for review execution `exe-24de7f8a686a`: 21,844,608 bytes, SHA-256 `29801ebda1de7b73175a8a89b53d40d306ba94d98b91549e998e88b1f2a06dc5`, with 17,765 events, 6 prior executions, and 2 current artifact payloads. The approval-provenance and checklist artifacts were included. Thirdus `get-artifact` returned bytes matching registered hashes for the package, approval provenance (`art-1765cfd78b03`), and checklist (`art-22d7849a4e03`). The reviewer independently verified all 17,765 event payload hashes and unique event IDs, both included artifact byte hashes, and both raw approval-record hashes.
+
+### Genuine independent review and persisted acceptance
+
+Thirdus launched fresh execution `exe-24de7f8a686a` with capability `strategerium`, root SDK thread `01a2276a-f704-7b22-9227-b58ff9722e05`, and completed turn `01a2276a-f74f-7083-9c60-5995336c8e01`. Strategerium created the separate Rules Lawyer child `/root/rules_lawyer_completion`, thread `01a2276b-7a79-7a32-8698-854bca9c2169`, completed turn `01a2276b-7aa4-76b0-8e70-fcb9a0446adc`. Its actual report returned PASS for AC1-AC5 and R1-R6, `Intent Fidelity: PASS`, and `Terminal Judgment: COMPLETE` against the full package SHA-256 above. The report retains the earlier `REPAIR REQUIRED` verdict as historical evidence.
+
+Thirdus `record-review` persisted `objective.review_recorded` event `21249`, outcome `accepted`, with reviewer message SHA-256 `6383c346fab035915a2f5fe0930b276c472fba552e43dc8bce365c65ed3371fe`. The CLI returned reviewer thread and turn IDs matching the completed child. A subsequent Thirdus `get-objective` read confirms objective runtime `completed`, acceptance `accepted`, seven append-only executions, and latest review execution `exe-24de7f8a686a` `completed`. The earlier `exe-4a3911de7ba6` remains preserved as `interrupted`.
+
+### Limitations and disposition update
+
+The Rules Lawyer noted that the package contains exact approval source records and their hashes, but not full source-log files for independent whole-file rehashing; upstream history omitted before Thirdus persistence also cannot be reconstructed. The root reviewer separately found the current user source log differs in size and SHA-256 from its extraction-time snapshot, while the approval record remains present and its embedded raw-record hash matches. The child judged R1 proven from the persisted approval artifact and record hashes, and Thirdus accepted its complete verdict. No code correction was justified by this review run; the earlier desktop-reader `notLoaded`/`interrupted` snapshot did not match the live Thirdus stream, which continued to a completed SDK turn, completed child, and persisted accepted review.
+
+**Superseding disposition:** the previous unresolved acceptance state is superseded by review event `21249`. The original objective is now accepted under its unchanged approved contract. PR #1 remains open and unmerged. No raw approval transcript or source conversation identifiers are published in this case record.
