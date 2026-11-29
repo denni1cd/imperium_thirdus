@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "case_id": "INQ-THIRDUS-20261128-02",
+  "objective_id": "obj-9f8de1f9e460",
+  "execution_id": "exe-ed0fd9e8da2c",
+  "selected_capability": "strategerium",
+  "original_contract_and_approval": "Preserved unchanged in the original Thirdus objective request.",
+  "recovery": {
+    "method": "Installed imperium-thirdus CLI resume-execution; original objective and execution reused.",
+    "continuation_sha256": "f49258e6565c3a4b97f92a61602d632efd896d085a644ff7b6fac208f59c7114",
+    "thread_id": "01a223ce-a55b-74f2-9c59-5946793d9392",
+    "turn_id": "01a22430-604f-7e92-ac74-85564e10588f",
+    "events": {
+      "execution_resumed": 2950,
+      "turn_started": 2951,
+      "worker_review_package_terminal_message": 3433,
+      "turn_completed": 3435,
+      "execution_terminal": 3436
+    },
+    "persisted_runtime_status": {
+      "objective": "completed",
+      "execution": "completed",
+      "terminal_error": null,
+      "meaning": "The native SDK turn ended. This is not a contract acceptance verdict."
+    }
+  },
+  "deliverable": {
+    "path": "C:\\Users\\Zero\\AppData\\Local\\Temp\\thirdus-household-preparedness-96ecbcbdc2994766a55a4bcab4ebbcfa\\household-emergency-preparedness.md",
+    "bytes": 20915,
+    "sha256": "7E10CF342593D8E197D3C19185077F02F361B89DD2B097FDD20D9791BCD55B62",
+    "structure": {
+      "time_period_sections": [
+        "Now / within 72 hours",
+        "Next 30 days",
+        "Periodic review or practice"
+      ],
+      "action_rows": 33,
+      "source_entries": 11,
+      "household_and_jurisdiction_unknowns_marked_for_personalization": true
+    },
+    "thirdus_registered_artifact_count": 0,
+    "sdk_command_evidence": "The SDK turn contains command-execution evidence for writing the file and an rg check that exited 0."
+  },
+  "worker_disposition": {
+    "terminal_message": "READY FOR REVIEW",
+    "independent_ac2_ac3_dispositions": "pending",
+    "ac1_ac4_ac5": "reserved for outer controller",
+    "isolated_native_rules_lawyer_available": false,
+    "host_collaboration_substituted": false,
+    "self_review_claimed": false,
+    "recursive_thirdus_commission_detected": false
+  },
+  "assignment_event_hash_correction": {
+    "pre_fix_regression": "Failed: assignment_sha256 did not equal SHA-256 of the adjacent assignment value.",
+    "new_event_assignment_sha256": "SHA-256 of the exact assignment value stored in the event.",
+    "new_event_controller_prompt_sha256": "SHA-256 of the complete controller-generated prompt string passed to the SDK adapter, before its skill marker and separate SkillInput metadata are added.",
+    "historical_original_event": "Preserved unchanged."
+  },
+  "evidence_limits": [
+    "The SDK event inventory records command execution but no native web or research tool event; claimed source access dates are not independently established by this execution trace.",
+    "The delivered file exists in the assigned workspace but Thirdus reports no registered artifact.",
+    "The completed execution cannot be safely resumed with the CLI; a replacement execution is required to obtain an independent review and finish the unchanged acceptance contract."
+  ],
+  "replacement_objective_created": false,
+  "source_of_runtime_evidence": "Read-only installed CLI get-objective and paginated get-evidence for the original IDs; filesystem metadata for the assigned deliverable."
+}

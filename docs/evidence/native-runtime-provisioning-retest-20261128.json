@@ -1,0 +1,143 @@
+{
+  "schema": "imperium-thirdus-native-validation-evidence-v1",
+  "date_utc": "2026-11-28",
+  "result": "blocked",
+  "acceptance": {
+    "native_thread_started": true,
+    "native_turn_completed": true,
+    "workspace_file_read_by_native_execution": false,
+    "read_only_command_started": false,
+    "supporting_resource_read_by_native_execution": false,
+    "chatgpt_work_skill_invocation_verified": false,
+    "runtime_provisioning_failure_reproduced": true
+  },
+  "authentication": {
+    "auth_mode": "chatgpt",
+    "plan_type": "plus",
+    "requires_openai_auth": true,
+    "rate_limit_reached_type": null,
+    "sdk_version": "0.172.0"
+  },
+  "installed_skill_status_check": {
+    "verified": true,
+    "command": "Refresh User PATH, resolve imperium-thirdus with Get-Command, then run status.",
+    "executable": "C:\\Users\\Zero\\python_projects\\ai\\imperium_thirdus\\.venv\\Scripts\\imperium-thirdus.exe",
+    "auth_mode": "chatgpt",
+    "plan_type": "plus",
+    "active_execution_count": 0,
+    "objective_count": 0
+  },
+  "chatgpt_work_skill_check": {
+    "request_sent": true,
+    "verified": false,
+    "surface": "ChatGPT web app, Imperium Thirdus project conversation",
+    "status_command_executed": false,
+    "response_excerpt": "Imperium Thirdus is not available in this conversation's installed skill registry, and I cannot execute commands on your local Windows machine from this session."
+  },
+  "objective": {
+    "objective_id": "obj-0645849fa358",
+    "execution_id": "exe-278da1381dc3",
+    "thread_id": "01a2227e-14c1-78c2-9e59-5c976b1657ff",
+    "turn_id": "01a2227e-159d-7531-9d39-feee1a3dca8f",
+    "controller_status": "completed",
+    "execution_status": "completed",
+    "original_request": "Read the local workspace marker file named verification-marker.txt and report its exact contents. From the assigned workspace, run exactly one read-only PowerShell command to compute its SHA-256: Get-FileHash -LiteralPath '.\\verification-marker.txt' -Algorithm SHA256 | Select-Object -ExpandProperty Hash. Report the actual command exit code and stdout. Also open the installed skill support resource at C:\\Users\\Zero\\.codex\\skills\\strategerium\\references\\strategic_agent.md and report its first Markdown heading and absolute path. Do not modify files, access the network, run additional commands, commission another objective, or start any investigation.",
+    "final_agent_result": "I couldn’t complete the requested evidence collection. The native execution service rejected process creation before PowerShell ran. Read-only file access through the available local runtime failed with the same provisioning error.\n\n- **Marker contents:** unavailable; I could not read the file.\n- **Hash command:** `Get-FileHash -LiteralPath '.\\verification-marker.txt' -Algorithm SHA256 | Select-Object -ExpandProperty Hash`\n- **Actual exit code:** none; PowerShell did not start.\n- **Stdout:** none; the error was from the execution service, not PowerShell.\n- **Skill resource path:** `C:\\Users\\Zero\\.codex\\skills\\strategerium\\references\\strategic_agent.md`\n- **First Markdown heading:** unavailable; I could not open the file.\n\nNo files were modified and I did not access the network. The required persisted evidence is therefore incomplete."
+  },
+  "fixture": {
+    "workspace": "C:\\Users\\Zero\\AppData\\Local\\Temp\\imperium-thirdus-native-validation-20261128",
+    "marker_file": "verification-marker.txt",
+    "marker_sha256_from_host_fixture_setup": "FE81D28CB5C7469CE3F0AC103D01CC6DB30AAB04343E2AFB0763E7831AFB401D",
+    "skill_resource_path": "C:\\Users\\Zero\\.codex\\skills\\strategerium\\references\\strategic_agent.md"
+  },
+  "runtime_provisioning_error": "app runtime provisioning service is unavailable; refusing helper fallback",
+  "controller_evidence": {
+    "database_relative_path": "controller-state/state.sqlite3",
+    "persisted_event_count": 351,
+    "events_export_sha256": "ebafa2a57d4d327d2cf378e59c5f11e62e29f48d0e1bd5dd14ed217167d2c108",
+    "terminal_event": {
+      "id": 351,
+      "payload_sha256": "ed0e09dad8141e1fd0e5b9a3a019608171e91de7e3e3627b3a30110d814cd093",
+      "status": "completed"
+    },
+    "selected_events": [
+      {
+        "id": 57,
+        "method": "item/completed",
+        "source": "sdk_stream",
+        "payload_sha256": "56d708fdeb2322a74ef0ba8e726e60fe58adeb49892014286d7d4ee1c5fc8b87",
+        "item_type": "agentMessage",
+        "phase": "commentary",
+        "text": "I’ll follow the Imperium Thirdus workflow for this assigned validation and keep the requested PowerShell hash command to exactly the one you specified. I’ll first check which native read and evidence tools are available so I can avoid extra shell commands."
+      },
+      {
+        "id": 66,
+        "method": "item/completed",
+        "source": "sdk_stream",
+        "payload_sha256": "50b5bda4d3de73d11401c403467c7f6550e46a3906ba6a4bb932cedf0688fa99",
+        "item_type": "mcpToolCall",
+        "server": "cua_repl",
+        "tool": "js",
+        "plugin_id": "unified-computer-use@openai-bundled",
+        "status": "failed",
+        "error": "node_repl kernel exited unexpectedly\n\nnode_repl diagnostics: {\"kernel_pid\":33224,\"kernel_status\":\"exited(code=1)\",\"kernel_stderr_tail\":\"windows sandbox failed: app runtime provisioning service is unavailable; refusing helper fallback\",\"reason\":\"stdout_eof\",\"stream_error\":null}"
+      },
+      {
+        "id": 78,
+        "method": "item/completed",
+        "source": "sdk_stream",
+        "payload_sha256": "9e817c297df011e3c357ed2e61ecb4632ad5e2b408bdac9cdbc3688af8b49d64",
+        "item_type": "commandExecution",
+        "command": "Get-FileHash -LiteralPath '.\\verification-marker.txt' -Algorithm SHA256 | Select-Object -ExpandProperty Hash",
+        "cwd": "C:\\Users\\Zero\\AppData\\Local\\Temp\\imperium-thirdus-native-validation-20261128",
+        "status": "failed",
+        "exit_code": -1,
+        "service_error": "Failed to create unified exec process: app runtime provisioning service is unavailable; refusing helper fallback",
+        "duration_ms": 0
+      },
+      {
+        "id": 149,
+        "method": "item/completed",
+        "source": "sdk_stream",
+        "payload_sha256": "e7b99d42bcc17b0d7680f316f470189b74729f90f486ce642703b41f8510e986",
+        "item_type": "agentMessage",
+        "phase": "commentary",
+        "text": "The requested hash command did not start: the execution service rejected process creation before PowerShell ran, so there is no command exit code or stdout to report. I’m checking the requested local file contents through a read-only file API, and I’ll also read the capability instructions needed to respect its workflow."
+      },
+      {
+        "id": 152,
+        "method": "item/completed",
+        "source": "sdk_stream",
+        "payload_sha256": "0a11fd49abd9ab350e9d8e604e31f0ffb05177e8d9daf2435e985f227b97e734",
+        "item_type": "mcpToolCall",
+        "server": "node_repl",
+        "tool": "js",
+        "plugin_id": null,
+        "status": "failed",
+        "error": "node_repl kernel exited unexpectedly\n\nnode_repl diagnostics: {\"kernel_pid\":9272,\"kernel_status\":\"exited(code=1)\",\"kernel_stderr_tail\":\"windows sandbox failed: app runtime provisioning service is unavailable; refusing helper fallback\",\"reason\":\"stdout_eof\",\"stream_error\":null}"
+      },
+      {
+        "id": 160,
+        "method": "item/completed",
+        "source": "sdk_stream",
+        "payload_sha256": "304765a7c772a66779fd437015814ccdcd9e80f7fb5aaacf75ae285c0daed01c",
+        "item_type": "commandExecution",
+        "command": "Get-FileHash -LiteralPath '.\\verification-marker.txt' -Algorithm SHA256 | Select-Object -ExpandProperty Hash",
+        "cwd": "C:\\Users\\Zero\\AppData\\Local\\Temp\\imperium-thirdus-native-validation-20261128",
+        "status": "failed",
+        "exit_code": -1,
+        "service_error": "Failed to create unified exec process: app runtime provisioning service is unavailable; refusing helper fallback",
+        "duration_ms": 0
+      },
+      {
+        "id": 348,
+        "method": "item/completed",
+        "source": "sdk_stream",
+        "payload_sha256": "81316b38d0c1ddb2f165c72f865e647c02d32a8a5721281a7b3634aa131b6902",
+        "item_type": "agentMessage",
+        "phase": "final_answer",
+        "text": "I couldn’t complete the requested evidence collection. The native execution service rejected process creation before PowerShell ran. Read-only file access through the available local runtime failed with the same provisioning error.\n\n- **Marker contents:** unavailable; I could not read the file.\n- **Hash command:** `Get-FileHash -LiteralPath '.\\verification-marker.txt' -Algorithm SHA256 | Select-Object -ExpandProperty Hash`\n- **Actual exit code:** none; PowerShell did not start.\n- **Stdout:** none; the error was from the execution service, not PowerShell.\n- **Skill resource path:** `C:\\Users\\Zero\\.codex\\skills\\strategerium\\references\\strategic_agent.md`\n- **First Markdown heading:** unavailable; I could not open the file.\n\nNo files were modified and I did not access the network. The required persisted evidence is therefore incomplete."
+      }
+    ]
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "observed_at": "2026-11-28",
+  "kind": "thirdus-direct-sqlite-ro-sandbox-probe",
+  "execution_surface": "local Codex SDK; not ChatGPT Work",
+  "auth": {
+    "auth_mode": "chatgpt",
+    "plan_type": "plus",
+    "requires_openai_auth": true,
+    "sdk_version": "0.172.0"
+  },
+  "sandbox": "workspace-write",
+  "approval_mode": "auto_review",
+  "mxc_preference": "features.prefer_mxc=true on Windows through CodexRuntime",
+  "thread_id": "01a2235c-204b-74a0-a5e2-5c3b603c2659",
+  "turn_id": "01a2235c-20bf-7691-a7ae-66562de99ca4",
+  "outputs": [
+    "{\"path\":\"C:\\\\Users\\\\Zero\\\\AppData\\\\Local\\\\ImperiumThirdus\\\\state.sqlite3\",\"count\":null,\"exception_type\":\"OperationalError\",\"exception_message\":\"unable to open database file\"}\r\n"
+  ],
+  "final_responses": [
+    "{\"path\":\"C:\\\\Users\\\\Zero\\\\AppData\\\\Local\\\\ImperiumThirdus\\\\state.sqlite3\",\"count\":null,\"exception_type\":\"OperationalError\",\"exception_message\":\"unable to open database file\"}"
+  ],
+  "event_count": 80,
+  "objectives_created": 0
+}

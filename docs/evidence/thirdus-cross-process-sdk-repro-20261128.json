@@ -1,0 +1,30 @@
+{
+  "case": "INQ-THIRDUS-20261128-02",
+  "kind": "genuine-sdk-cross-process-ownership-reproduction",
+  "result": "reproduced",
+  "auth_mode": "chatgpt",
+  "api_key_fallback": false,
+  "workspace": "C:\\Users\\Zero\\AppData\\Local\\Temp\\thirdus-inquisition-20261128\\workspace",
+  "owner": {
+    "process_role": "A",
+    "thread_id": "01a223fd-37a6-7a31-9ff2-e906609a7b3a",
+    "turn_id": "01a223fd-381c-7290-bd55-4592355b6df1",
+    "command": "Start-Sleep -Seconds 40",
+    "command_status": "completed",
+    "turn_status": "completed",
+    "process_exit_code": 0
+  },
+  "controller": {
+    "process_role": "B",
+    "sdk_server": "separate stdio App Server",
+    "target_thread_id": "01a223fd-37a6-7a31-9ff2-e906609a7b3a",
+    "target_turn_id": "01a223fd-381c-7290-bd55-4592355b6df1",
+    "attempted_action": "turn/steer",
+    "process_exit_code": 0,
+    "action_result": "failed",
+    "exception": "InvalidRequestError",
+    "error": "JSON-RPC error -32600: thread not found: 01a223fd-37a6-7a31-9ff2-e906609a7b3a"
+  },
+  "method": "Two real Python SDK processes. Both performed the SDK ChatGPT account and rate-limit check. Process A started an SDK thread and a live PowerShell sleep turn. Process B started a different SDK/App Server and called the runtime steer method with A's exact thread and turn IDs. B failed while A completed its command and turn normally; no process was stopped and no transport-close error was induced.",
+  "temporary_probe": "%TEMP%\\thirdus-inquisition-20261128\\cross_process_sdk_repro.py"
+}

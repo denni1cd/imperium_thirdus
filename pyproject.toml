@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "imperium-thirdus"
+version = "0.2.0"
+description = "Persistent, deterministic orchestration for native Codex skill executions."
+requires-python = ">=3.10"
+dependencies = [
+  "openai-codex==0.172.0",
+]
+
+[project.scripts]
+imperium-thirdus = "imperium_thirdus.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+imperium_thirdus = ["event_routes.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100

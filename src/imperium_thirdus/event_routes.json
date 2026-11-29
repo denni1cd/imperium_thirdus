@@ -1,0 +1,24 @@
+{
+  "rules": [
+    {
+      "event_type": "execution.completed",
+      "source_kind": "objective",
+      "capability_id": "adeptus-inquisition",
+      "assignment_type": "review",
+      "condition": "objective.investigate_on_completion",
+      "requires_explicit_authorization": true,
+      "assignment_builder": "inquisition_assignment",
+      "enabled": true
+    },
+    {
+      "event_type": "execution.failed",
+      "source_kind": "objective",
+      "capability_id": "adeptus-inquisition",
+      "assignment_type": "recovery",
+      "condition": "objective.investigate_on_completion",
+      "requires_explicit_authorization": true,
+      "assignment_builder": "inquisition_assignment",
+      "enabled": true
+    }
+  ]
+}
