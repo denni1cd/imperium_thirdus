@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import stat
 from threading import RLock
 from typing import Any, Iterator
 import uuid
@@ -23,6 +24,48 @@ def _now() -> str:
 
 def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+
+
+def _event_history_snapshot_in_transaction(
+    db: sqlite3.Connection, execution_ids: list[str]
+) -> dict[str, Any]:
+    rows: list[dict[str, Any]] = []
+    for execution_id in execution_ids:
+        events = db.execute(
+            """SELECT id, execution_id, thread_id, turn_id, sequence, method, source,
+                      observed_at, payload_json, payload_sha256
+               FROM events WHERE execution_id=? ORDER BY id""",
+            (execution_id,),
+        ).fetchall()
+        for event in events:
+            if hashlib.sha256(event["payload_json"].encode("utf-8")).hexdigest() != event["payload_sha256"]:
+                raise ValueError(f"Evidence integrity mismatch for event {event['id']}")
+            rows.append({
+                "id": event["id"], "execution_id": event["execution_id"],
+                "thread_id": event["thread_id"], "turn_id": event["turn_id"],
+                "sequence": event["sequence"], "method": event["method"],
+                "source": event["source"], "observed_at": event["observed_at"],
+                "payload_sha256": event["payload_sha256"],
+            })
+    return {"event_count": len(rows), "sha256": hashlib.sha256(_json(rows).encode("utf-8")).hexdigest()}
+
+
+def _validated_workspace_path(path: Path) -> Path:
+    lexical = Path(os.path.abspath(path))
+    try:
+        metadata = lexical.lstat()
+    except OSError as exc:
+        raise ValueError(f"Objective workspace is unavailable: {lexical}: {exc}") from exc
+    if lexical.is_symlink() or getattr(metadata, "st_file_attributes", 0) & getattr(
+        stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400
+    ):
+        raise ValueError(f"Objective workspace root is a symlink or junction: {lexical}")
+    resolved = lexical.resolve(strict=True)
+    if os.path.normcase(str(resolved)) != os.path.normcase(str(lexical)):
+        raise ValueError(f"Objective workspace resolves through a symlink or junction: {lexical}")
+    if not resolved.is_dir():
+        raise ValueError(f"Objective workspace is not a directory: {resolved}")
+    return resolved
 
 
 class StateStore:
@@ -73,6 +116,8 @@ class StateStore:
                     investigate_on_completion INTEGER NOT NULL DEFAULT 0,
                     investigation_authorized INTEGER NOT NULL DEFAULT 0,
                     investigation_authorization_id TEXT,
+                    acceptance_required INTEGER NOT NULL DEFAULT 0,
+                    acceptance_status TEXT NOT NULL DEFAULT 'not_required',
                     result TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
@@ -193,6 +238,14 @@ class StateStore:
                 db.execute(
                     "ALTER TABLE objectives ADD COLUMN investigation_authorization_id TEXT"
                 )
+            if "acceptance_required" not in columns:
+                db.execute(
+                    "ALTER TABLE objectives ADD COLUMN acceptance_required INTEGER NOT NULL DEFAULT 0"
+                )
+            if "acceptance_status" not in columns:
+                db.execute(
+                    "ALTER TABLE objectives ADD COLUMN acceptance_status TEXT NOT NULL DEFAULT 'not_required'"
+                )
             if "contract_approved" in columns:
                 # Preserve explicit v1 approval as authorization while removing its
                 # obsolete contract terminology and installation-manifest dependency.
@@ -211,7 +264,7 @@ class StateStore:
                 db.execute("ALTER TABLE objectives DROP COLUMN contract_id")
             if "contract_approved" in columns:
                 db.execute("ALTER TABLE objectives DROP COLUMN contract_approved")
-            db.execute("PRAGMA user_version = 3")
+            db.execute("PRAGMA user_version = 4")
 
     def create_objective(
         self,
@@ -256,6 +309,343 @@ class StateStore:
                  str(Path(workspace).resolve()), ExecutionStatus.QUEUED.value, now),
             )
         return self.get_execution(execution_id)
+
+    def create_followup_execution(
+        self, objective_id: str, workspace: str, capability_id: str | None, *, kind: str
+    ) -> Execution:
+        """Append follow-up work without changing the objective's approved contract."""
+        if kind not in {"review", "correction", "followup"}:
+            raise ValueError("Follow-up kind must be review, correction, or followup")
+        execution_id = f"exe-{uuid.uuid4().hex[:12]}"
+        now = _now()
+        with self._lock, self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            objective = db.execute(
+                "SELECT workspace, acceptance_required, acceptance_status FROM objectives WHERE id=?",
+                (objective_id,),
+            ).fetchone()
+            if objective is None:
+                raise KeyError(f"Unknown objective {objective_id}")
+            active = db.execute(
+                "SELECT id FROM executions WHERE objective_id=? AND status IN (?, ?, ?) LIMIT 1",
+                (objective_id, ExecutionStatus.QUEUED.value, ExecutionStatus.RUNNING.value,
+                 ExecutionStatus.RECOVERABLE.value),
+            ).fetchone()
+            if active:
+                raise ValueError("Objective already has active or recoverable work")
+            original_workspace = _validated_workspace_path(Path(objective["workspace"]))
+            requested_workspace = _validated_workspace_path(Path(workspace))
+            if os.path.normcase(str(original_workspace)) != os.path.normcase(str(requested_workspace)):
+                raise ValueError("Follow-up work must use the objective's original workspace")
+            db.execute(
+                """INSERT INTO executions
+                   (id, objective_id, kind, capability_id, workspace, status, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (execution_id, objective_id, kind, capability_id,
+                str(original_workspace), ExecutionStatus.QUEUED.value, now),
+            )
+            next_acceptance = (
+                "pending_review" if objective["acceptance_required"]
+                else objective["acceptance_status"]
+            )
+            db.execute(
+                "UPDATE objectives SET acceptance_status=?, status=?, updated_at=? WHERE id=?",
+                (next_acceptance, ObjectiveStatus.ACTIVE.value, now, objective_id),
+            )
+            self._append_event_in_transaction(db, {
+                "execution_id": execution_id,
+                "event_key": f"objective-followup:{execution_id}",
+                "method": "objective.followup_started",
+                "source": "thirdus_controller",
+                "payload": {"objective_id": objective_id, "execution_id": execution_id,
+                            "kind": kind, "acceptance_status": next_acceptance},
+            })
+        return self.get_execution(execution_id)
+
+    def require_review(self, objective_id: str, reason: str = "") -> dict[str, Any]:
+        """Opt an existing objective into explicit independent acceptance review."""
+        with self._lock, self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            objective = db.execute(
+                "SELECT acceptance_required, acceptance_status FROM objectives WHERE id=?",
+                (objective_id,),
+            ).fetchone()
+            if objective is None:
+                raise KeyError(f"Unknown objective {objective_id}")
+            executions = db.execute(
+                "SELECT id FROM executions WHERE objective_id=? ORDER BY created_at, id",
+                (objective_id,),
+            ).fetchall()
+            if not executions:
+                raise ValueError("Cannot require review before the objective has an execution")
+            status = "pending_review"
+            db.execute(
+                "UPDATE objectives SET acceptance_required=1, acceptance_status=?, updated_at=? WHERE id=?",
+                (status, _now(), objective_id),
+            )
+            self._append_event_in_transaction(db, {
+                "execution_id": executions[-1]["id"],
+                "event_key": f"objective-review-required:{objective_id}:{uuid.uuid4().hex}",
+                "method": "objective.review_required",
+                "source": "thirdus_controller",
+                "payload": {"objective_id": objective_id, "reason": reason,
+                            "acceptance_status": status},
+            })
+        return {"objective_id": objective_id, "acceptance_required": True,
+                "acceptance_status": status}
+
+    def record_objective_review(
+        self,
+        objective_id: str,
+        reviewer_execution_id: str,
+        outcome: str,
+        payload: dict[str, Any],
+        expected_execution_ids: list[str],
+        expected_execution_state: list[dict[str, Any]],
+        expected_artifacts: list[dict[str, Any]],
+        expected_artifact_history: list[dict[str, Any]],
+        expected_review_snapshot: dict[str, Any],
+    ) -> ExecutionEvent:
+        if outcome not in {"accepted", "changes_requested", "blocked", "contract_defect"}:
+            raise ValueError("Unsupported objective review outcome")
+        with self._lock, self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            objective = db.execute(
+                "SELECT acceptance_required, acceptance_status, original_request, requirements_json, workspace "
+                "FROM objectives WHERE id=?", (objective_id,)
+            ).fetchone()
+            if objective is None:
+                raise KeyError(f"Unknown objective {objective_id}")
+            if not objective["acceptance_required"]:
+                raise ValueError("Objective acceptance review has not been required")
+            if objective["acceptance_status"] != "pending_review":
+                raise ValueError("Objective does not currently have a pending acceptance review")
+            contract_sha256 = hashlib.sha256(_json({
+                "original_request": objective["original_request"],
+                "requirements": json.loads(objective["requirements_json"]),
+                "workspace": objective["workspace"],
+            }).encode("utf-8")).hexdigest()
+            if payload.get("contract_sha256") != contract_sha256:
+                raise ValueError("Approved objective contract changed while review was being recorded")
+            pending = db.execute(
+                "SELECT id FROM executions WHERE objective_id=? AND status IN (?, ?, ?) LIMIT 1",
+                (objective_id, ExecutionStatus.QUEUED.value, ExecutionStatus.RUNNING.value,
+                 ExecutionStatus.RECOVERABLE.value),
+            ).fetchone()
+            if pending:
+                raise ValueError("All objective executions must be terminal before recording review")
+            reviewer = db.execute(
+                "SELECT objective_id, kind, status, capability_id FROM executions WHERE id=?",
+                (reviewer_execution_id,),
+            ).fetchone()
+            if (reviewer is None or reviewer["objective_id"] != objective_id
+                    or reviewer["kind"] != "review"
+                    or reviewer["status"] != ExecutionStatus.COMPLETED.value):
+                raise ValueError("Review execution must be a completed review execution of this objective")
+            latest_execution = db.execute(
+                "SELECT id FROM executions WHERE objective_id=? ORDER BY created_at DESC, id DESC LIMIT 1",
+                (objective_id,),
+            ).fetchone()
+            if latest_execution is None or latest_execution["id"] != reviewer_execution_id:
+                raise ValueError("Review execution is stale; create a new review after the latest objective work")
+            existing_review = db.execute(
+                "SELECT 1 FROM events WHERE execution_id=? AND method='objective.review_recorded' LIMIT 1",
+                (reviewer_execution_id,),
+            ).fetchone()
+            if existing_review:
+                raise ValueError("This review execution has already been recorded")
+            assignment_row = db.execute(
+                """SELECT payload_json, payload_sha256 FROM events
+                   WHERE execution_id=? AND method='execution.assignment_prepared'
+                   ORDER BY id DESC LIMIT 1""",
+                (reviewer_execution_id,),
+            ).fetchone()
+            if (assignment_row is not None and hashlib.sha256(
+                    assignment_row["payload_json"].encode("utf-8")
+                ).hexdigest() != assignment_row["payload_sha256"]):
+                raise ValueError("Review assignment receipt failed its persisted payload hash")
+            assignment_payload = json.loads(assignment_row["payload_json"]) if assignment_row else {}
+            review_snapshot_sha256 = assignment_payload.get("review_snapshot_sha256")
+            assigned_review_snapshot = assignment_payload.get("review_snapshot")
+            if (assignment_payload.get("followup_kind") != "review"
+                    or assignment_payload.get("capability_id") != reviewer["capability_id"]
+                    or not isinstance(review_snapshot_sha256, str)
+                    or len(review_snapshot_sha256) != 64
+                    or any(character not in "0123456789abcdef" for character in review_snapshot_sha256)
+                    or payload.get("review_snapshot_sha256") != review_snapshot_sha256
+                    or not isinstance(assigned_review_snapshot, dict)
+                    or expected_review_snapshot != assigned_review_snapshot
+                    or hashlib.sha256(_json(expected_review_snapshot).encode("utf-8")).hexdigest()
+                    != review_snapshot_sha256):
+                raise ValueError("Review-time snapshot does not match the durable assignment receipt")
+            current_ids = [row["id"] for row in db.execute(
+                "SELECT id FROM executions WHERE objective_id=? ORDER BY created_at, id", (objective_id,)
+            ).fetchall()]
+            execution_rows = db.execute(
+                """SELECT id, kind, parent_execution_id, capability_id, workspace, status,
+                          thread_id, turn_id, controller_session_id, started_at, completed_at, result, error
+                   FROM executions
+                   WHERE objective_id=? ORDER BY created_at, id""", (objective_id,)
+            ).fetchall()
+            current_execution_state = [{
+                "id": row["id"], "kind": row["kind"],
+                "parent_execution_id": row["parent_execution_id"],
+                "capability_id": row["capability_id"], "workspace": row["workspace"],
+                "status": row["status"],
+                "thread_id": row["thread_id"], "turn_id": row["turn_id"],
+                "controller_session_id": row["controller_session_id"],
+                "started_at": row["started_at"], "completed_at": row["completed_at"],
+                "result_sha256": hashlib.sha256(row["result"].encode("utf-8")).hexdigest()
+                if row["result"] is not None else None,
+                "error_sha256": hashlib.sha256(row["error"].encode("utf-8")).hexdigest()
+                if row["error"] is not None else None,
+            } for row in execution_rows]
+            reviewed_execution_rows = [{
+                "id": row["id"], "kind": row["kind"], "status": row["status"],
+                "parent_execution_id": row["parent_execution_id"],
+                "capability_id": row["capability_id"], "workspace": row["workspace"],
+                "thread_id": row["thread_id"], "turn_id": row["turn_id"],
+                "controller_session_id": row["controller_session_id"],
+                "started_at": row["started_at"], "completed_at": row["completed_at"],
+                "result": row["result"], "error": row["error"],
+            } for row in execution_rows if row["id"] != reviewer_execution_id]
+            reviewed_execution_state = [row for row in current_execution_state
+                                        if row["id"] != reviewer_execution_id]
+            current_artifact_history = [dict(row) for row in db.execute(
+                """SELECT a.id, a.execution_id, a.path, a.kind, a.source, a.sha256,
+                          a.managed, a.captured_at
+                   FROM artifacts a JOIN executions e ON e.id=a.execution_id
+                   WHERE e.objective_id=?
+                   ORDER BY e.created_at, e.id, a.captured_at, a.id""", (objective_id,)
+            ).fetchall()]
+            reviewed_execution_ids = [row["id"] for row in reviewed_execution_rows]
+            reviewed_artifact_history = [row for row in current_artifact_history
+                                         if row["execution_id"] != reviewer_execution_id]
+            current_review_event_history = _event_history_snapshot_in_transaction(
+                db, reviewed_execution_ids
+            )
+            review_artifact_verification = expected_review_snapshot.get("artifact_verification")
+            artifact_history_ids = {row["id"] for row in reviewed_artifact_history}
+            represented_artifact_ids: list[str] = []
+            verified_artifact_ids: list[str] = []
+            if isinstance(review_artifact_verification, list):
+                for item in review_artifact_verification:
+                    if not isinstance(item, dict):
+                        continue
+                    artifact_id = item.get("artifact_id")
+                    artifact_ids = item.get("artifact_ids")
+                    if isinstance(artifact_ids, list) and all(
+                        isinstance(value, str) for value in artifact_ids
+                    ):
+                        represented_artifact_ids.extend(artifact_ids)
+                    elif isinstance(artifact_id, str):
+                        represented_artifact_ids.append(artifact_id)
+                    if (item.get("current") is True and item.get("verified") is True
+                            and isinstance(artifact_id, str)):
+                        verified_artifact_ids.append(artifact_id)
+            history_by_id = {row["id"]: row for row in reviewed_artifact_history}
+            verified_current_artifacts = [{
+                "id": artifact_id,
+                "execution_id": history_by_id[artifact_id]["execution_id"],
+                "path": history_by_id[artifact_id]["path"],
+                "sha256": history_by_id[artifact_id]["sha256"],
+            } for artifact_id in verified_artifact_ids if artifact_id in history_by_id]
+            verified_current_artifacts.sort(key=lambda row: (row["execution_id"], row["id"]))
+            review_snapshot_valid = (
+                expected_review_snapshot.get("objective_id") == objective_id
+                and expected_review_snapshot.get("contract_sha256") == contract_sha256
+                and expected_review_snapshot.get("executions") == reviewed_execution_rows
+                and expected_review_snapshot.get("execution_state") == reviewed_execution_state
+                and expected_review_snapshot.get("evidence_event_history") == current_review_event_history
+                and expected_review_snapshot.get("artifact_history") == reviewed_artifact_history
+                and expected_review_snapshot.get("current_artifacts") == expected_artifacts
+                and isinstance(review_artifact_verification, list)
+                and len(represented_artifact_ids) == len(set(represented_artifact_ids))
+                and set(represented_artifact_ids) == artifact_history_ids
+                and len(verified_artifact_ids) == len(set(verified_artifact_ids))
+                and verified_current_artifacts == expected_artifacts
+            )
+            if not review_snapshot_valid:
+                raise ValueError("Review assignment basis does not match the current objective database state")
+            if any(row["execution_id"] == reviewer_execution_id for row in current_artifact_history):
+                raise ValueError("Review execution changed workspace artifacts; record a fresh review")
+            history_by_id = {row["id"]: row for row in current_artifact_history}
+            if len({row["id"] for row in expected_artifacts}) != len(expected_artifacts):
+                raise ValueError("Objective review snapshot contains duplicate artifact IDs")
+            for artifact in expected_artifacts:
+                historical = history_by_id.get(artifact.get("id"))
+                if (historical is None or historical["kind"].casefold() == "delete"
+                        or any(historical[key] != artifact.get(key)
+                               for key in ("id", "execution_id", "path", "sha256"))):
+                    raise ValueError("Current artifact snapshot is not a matching persisted artifact version")
+            if (current_ids != expected_execution_ids
+                    or current_execution_state != expected_execution_state
+                    or current_artifact_history != expected_artifact_history):
+                raise ValueError("Objective changed while review was being recorded; review snapshot is stale")
+            reviewer_event_history = _event_history_snapshot_in_transaction(db, [reviewer_execution_id])
+            event = self._append_event_in_transaction(db, {
+                "execution_id": reviewer_execution_id,
+                "event_key": f"objective-review:{reviewer_execution_id}:{uuid.uuid4().hex}",
+                "method": "objective.review_recorded",
+                "source": "thirdus_controller",
+                "payload": {**payload, "objective_id": objective_id, "outcome": outcome,
+                            "execution_ids": current_ids, "execution_state": current_execution_state,
+                            "artifacts": expected_artifacts,
+                            "review_basis_execution_ids": reviewed_execution_ids,
+                            "review_basis_evidence_event_history": current_review_event_history,
+                            "review_execution_evidence_event_history": reviewer_event_history,
+                            "artifact_history_sha256": hashlib.sha256(
+                                _json(current_artifact_history).encode("utf-8")
+                            ).hexdigest()},
+            })
+            db.execute(
+                "UPDATE objectives SET acceptance_status=?, updated_at=? WHERE id=?",
+                (outcome, _now(), objective_id),
+            )
+            return event
+
+    def invalidate_objective_acceptance(
+        self, objective_id: str, reason: str, *, expected_review_event_id: int | None
+    ) -> bool:
+        """Mark a previously accepted snapshot stale while retaining its review event."""
+        with self._lock, self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            objective = db.execute(
+                "SELECT acceptance_required, acceptance_status FROM objectives WHERE id=?",
+                (objective_id,),
+            ).fetchone()
+            if objective is None:
+                raise KeyError(f"Unknown objective {objective_id}")
+            if not objective["acceptance_required"] or objective["acceptance_status"] != "accepted":
+                return False
+            latest_review = db.execute(
+                """SELECT id FROM events WHERE method='objective.review_recorded'
+                   AND execution_id IN (SELECT id FROM executions WHERE objective_id=?)
+                   ORDER BY id DESC LIMIT 1""", (objective_id,)
+            ).fetchone()
+            if (latest_review["id"] if latest_review else None) != expected_review_event_id:
+                return False
+            latest = db.execute(
+                "SELECT id FROM executions WHERE objective_id=? ORDER BY created_at DESC, id DESC LIMIT 1",
+                (objective_id,),
+            ).fetchone()
+            if latest is None:
+                raise RuntimeError("Accepted objective has no execution for a staleness event")
+            now = _now()
+            db.execute(
+                "UPDATE objectives SET acceptance_status='pending_review', updated_at=? WHERE id=?",
+                (now, objective_id),
+            )
+            self._append_event_in_transaction(db, {
+                "execution_id": latest["id"],
+                "event_key": f"objective-acceptance-stale:{objective_id}:{uuid.uuid4().hex}",
+                "method": "objective.acceptance_invalidated",
+                "source": "thirdus_controller",
+                "payload": {"objective_id": objective_id, "reason": reason,
+                            "previous_status": "accepted", "acceptance_status": "pending_review",
+                            "invalidated_review_event_id": expected_review_event_id},
+            })
+            return True
 
     def create_objective_with_execution(
         self,
@@ -641,6 +1031,13 @@ class StateStore:
             )
         return artifact_id
 
+    def get_artifact(self, artifact_id: str) -> dict[str, Any]:
+        with self._connect() as db:
+            row = db.execute("SELECT * FROM artifacts WHERE id=?", (artifact_id,)).fetchone()
+        if row is None:
+            raise KeyError(f"Unknown artifact {artifact_id}")
+        return dict(row)
+
     def append_event(self, event: dict[str, Any]) -> ExecutionEvent:
         with self._lock, self._connect() as db:
             return self._append_event_in_transaction(db, event)
@@ -699,7 +1096,12 @@ class StateStore:
             investigate_on_completion=bool(row["investigate_on_completion"]),
             investigation_authorized=bool(row["investigation_authorized"]),
             investigation_authorization_id=row["investigation_authorization_id"],
-            result=row["result"], decisions=tuple(dict(item) for item in decisions),
+            result=row["result"],
+            acceptance_required=(bool(row["acceptance_required"])
+                                 if "acceptance_required" in row.keys() else False),
+            acceptance_status=(row["acceptance_status"]
+                               if "acceptance_status" in row.keys() else "not_required"),
+            decisions=tuple(dict(item) for item in decisions),
             execution_ids=tuple(item["id"] for item in executions),
         )
 
@@ -752,6 +1154,25 @@ class StateStore:
             ).fetchall()
         return [self._event(row) for row in rows]
 
+    def has_persisted_agent_message(
+        self, execution_id: str, thread_id: str, turn_id: str, text: str
+    ) -> bool:
+        """Check a specific completed child turn without depending on page position."""
+        with self._connect() as db:
+            rows = db.execute(
+                """SELECT payload_json, payload_sha256 FROM events
+                   WHERE execution_id=? AND thread_id=? AND turn_id=? ORDER BY id""",
+                (execution_id, thread_id, turn_id),
+            ).fetchall()
+        for row in rows:
+            payload_json = row["payload_json"]
+            if hashlib.sha256(payload_json.encode("utf-8")).hexdigest() != row["payload_sha256"]:
+                raise ValueError("Persisted reviewer event failed its SHA-256 integrity check")
+            item = json.loads(payload_json).get("item", {})
+            if item.get("type") == "agentMessage" and item.get("text") == text:
+                return True
+        return False
+
     def get_event(self, event_id: int) -> ExecutionEvent:
         with self._connect() as db:
             row = db.execute("SELECT * FROM events WHERE id=?", (event_id,)).fetchone()
@@ -759,10 +1180,13 @@ class StateStore:
             raise KeyError(f"Unknown event {event_id}")
         return self._event(row)
 
-    def list_artifacts(self, execution_id: str) -> list[dict[str, Any]]:
+    def list_artifacts(self, execution_id: str, *, include_deletions: bool = False) -> list[dict[str, Any]]:
         with self._connect() as db:
-            rows = db.execute("SELECT * FROM artifacts WHERE execution_id=? ORDER BY captured_at, id",
-                              (execution_id,)).fetchall()
+            sql = "SELECT * FROM artifacts WHERE execution_id=?"
+            if not include_deletions:
+                sql += " AND lower(kind)!='delete'"
+            sql += " ORDER BY captured_at, id"
+            rows = db.execute(sql, (execution_id,)).fetchall()
         return [dict(row) for row in rows]
 
     def list_executions(self, objective_id: str) -> list[Execution]:

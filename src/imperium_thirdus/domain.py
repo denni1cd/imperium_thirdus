@@ -47,6 +47,8 @@ class Objective:
     investigation_authorized: bool = False
     investigation_authorization_id: str | None = None
     result: str | None = None
+    acceptance_required: bool = False
+    acceptance_status: str = "not_required"
     decisions: tuple[dict[str, Any], ...] = ()
     execution_ids: tuple[str, ...] = ()
 

@@ -25,7 +25,7 @@ from imperium_thirdus.codex_runtime import (
     _codex_config_for_platform,
 )
 from imperium_thirdus.controller import ThirdusController
-from imperium_thirdus.domain import Capability, Execution, ExecutionStatus, ObjectiveStatus
+from imperium_thirdus.domain import Capability, ExecutionStatus, ObjectiveStatus
 from imperium_thirdus.event_dispatch import EventDispatcher
 from imperium_thirdus.cli import _load_event_rules, _status, build_parser
 from imperium_thirdus.store import StateStore
@@ -114,6 +114,207 @@ class ThirdusStoreTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp.cleanup()
 
+    def test_stale_acceptance_invalidation_cannot_clobber_a_newer_review(self) -> None:
+        from imperium_thirdus.controller import _execution_review_snapshot, _safe_json
+
+        workspace = self.root / "authorized-workspace"
+        workspace.mkdir()
+        objective, first = self.store.create_objective_with_execution(
+            "contract", ["AC1: verify"], str(workspace), None
+        )
+        self.store.set_execution_status(first.id, ExecutionStatus.COMPLETED, result="done")
+        self.store.require_review(objective.id)
+        first_review = self.store.create_followup_execution(
+            objective.id, str(workspace), "strategerium", kind="review"
+        )
+        self.store.set_execution_status(first_review.id, ExecutionStatus.COMPLETED, result="reviewed")
+
+        def accept_with(target_store: StateStore, execution_id: str):
+            current_objective = target_store.get_objective(objective.id)
+            executions = target_store.list_executions(objective.id)
+            reviewer = target_store.get_execution(execution_id)
+            reviewed_executions = [item for item in executions if item.id != execution_id]
+            controller = ThirdusController(
+                target_store, FakeRuntime(),
+                FakeRegistry(Capability(reviewer.capability_id, "test", "test")), event_rules=[],
+            )
+            review_snapshot = controller._review_objective_snapshot(
+                current_objective, reviewed_executions
+            )
+            review_snapshot_sha256 = hashlib.sha256(_safe_json(review_snapshot).encode("utf-8")).hexdigest()
+            target_store.append_event({
+                "execution_id": execution_id,
+                "event_key": f"assignment-prepared:{execution_id}",
+                "method": "execution.assignment_prepared",
+                "source": "test_fixture",
+                "payload": {"followup_kind": "review", "capability_id": "strategerium",
+                            "review_snapshot_sha256": review_snapshot_sha256,
+                            "review_snapshot": review_snapshot},
+            })
+            payload = {
+                "contract_sha256": hashlib.sha256(_safe_json({
+                    "original_request": current_objective.original_request,
+                    "requirements": current_objective.requirements,
+                    "workspace": current_objective.workspace,
+                }).encode("utf-8")).hexdigest(),
+                "review_snapshot_sha256": review_snapshot_sha256,
+            }
+            return target_store.record_objective_review(
+                objective.id, execution_id, "accepted", payload,
+                [item.id for item in executions], _execution_review_snapshot(executions),
+                review_snapshot["current_artifacts"], review_snapshot["artifact_history"],
+                review_snapshot,
+            )
+
+        stale_review_event = accept_with(self.store, first_review.id)
+        other_process_store = StateStore(self.store.database)
+        other_process_store.require_review(objective.id)
+        correction = other_process_store.create_followup_execution(
+            objective.id, str(workspace), "strategerium", kind="correction"
+        )
+        other_process_store.set_execution_status(
+            correction.id, ExecutionStatus.COMPLETED, result="corrected"
+        )
+        time.sleep(0.003)
+        newer_review = other_process_store.create_followup_execution(
+            objective.id, str(workspace), "strategerium", kind="review"
+        )
+        other_process_store.set_execution_status(
+            newer_review.id, ExecutionStatus.COMPLETED, result="reviewed newer state"
+        )
+        fresh_review_event = accept_with(other_process_store, newer_review.id)
+        self.assertGreater(fresh_review_event.id, stale_review_event.id)
+
+        invalidated = self.store.invalidate_objective_acceptance(
+            objective.id, "stale reason from previous snapshot",
+            expected_review_event_id=stale_review_event.id,
+        )
+        self.assertFalse(invalidated)
+        self.assertEqual(self.store.get_objective(objective.id).acceptance_status, "accepted")
+
+    def test_accepted_review_invalidates_when_persisted_source_evidence_changes(self) -> None:
+        from imperium_thirdus.controller import _execution_review_snapshot, _safe_json
+
+        workspace = self.root / "evidence-workspace"
+        workspace.mkdir()
+        objective, first = self.store.create_objective_with_execution(
+            "contract", ["AC1: verify the sourced deliverable"], str(workspace), None
+        )
+        self.store.set_execution_status(first.id, ExecutionStatus.COMPLETED, result="READY FOR REVIEW")
+        self.store.append_event({
+            "execution_id": first.id,
+            "event_key": "source-evidence:initial",
+            "method": "native.web_search",
+            "source": "sdk_stream",
+            "payload": {"query": "authoritative emergency preparedness source",
+                        "url": "https://example.test"},
+        })
+        self.store.require_review(objective.id)
+        reviewer = self.store.create_followup_execution(
+            objective.id, str(workspace), "strategerium", kind="review"
+        )
+        self.store.set_execution_status(reviewer.id, ExecutionStatus.COMPLETED, result="PASS")
+        controller = ThirdusController(
+            self.store, FakeRuntime(), FakeRegistry(Capability("strategerium", "test", "test")),
+            event_rules=[],
+        )
+        basis = controller._review_objective_snapshot(objective, [self.store.get_execution(first.id)])
+        basis_sha256 = hashlib.sha256(_safe_json(basis).encode("utf-8")).hexdigest()
+        self.store.append_event({
+            "execution_id": reviewer.id,
+            "event_key": f"assignment-prepared:{reviewer.id}",
+            "method": "execution.assignment_prepared",
+            "source": "test_fixture",
+            "payload": {"followup_kind": "review", "capability_id": "strategerium",
+                        "review_snapshot": basis, "review_snapshot_sha256": basis_sha256},
+        })
+        contract_sha256 = hashlib.sha256(_safe_json({
+            "original_request": objective.original_request,
+            "requirements": objective.requirements,
+            "workspace": objective.workspace,
+        }).encode("utf-8")).hexdigest()
+        executions = self.store.list_executions(objective.id)
+        accepted = self.store.record_objective_review(
+            objective.id, reviewer.id, "accepted",
+            {"contract_sha256": contract_sha256, "review_snapshot_sha256": basis_sha256,
+             "reviewer_execution_id": reviewer.id, "reviewer_thread_id": "reviewer-child",
+             "reviewer_message": "Criterion Results: AC1 PASS",
+             "reviewer_message_sha256": hashlib.sha256(
+                 b"Criterion Results: AC1 PASS"
+             ).hexdigest()},
+            [item.id for item in executions], _execution_review_snapshot(executions),
+            basis["current_artifacts"], basis["artifact_history"], basis,
+        )
+        self.assertGreater(accepted.payload["review_basis_evidence_event_history"]["event_count"], 0)
+        self.assertEqual(self.store.get_objective(objective.id).acceptance_status, "accepted")
+
+        self.store.append_event({
+            "execution_id": first.id,
+            "event_key": "source-evidence:changed-after-review",
+            "method": "native.web_open_page",
+            "source": "sdk_stream",
+            "payload": {"url": "https://example.test", "title": "changed source evidence"},
+        })
+        summary = asyncio.run(controller.get_objective(objective.id))
+        self.assertEqual(summary["acceptance_status"], "pending_review")
+        invalidation = [event for execution in self.store.list_executions(objective.id)
+                        for event in self.store.list_events(execution.id)
+                        if event.method == "objective.acceptance_invalidated"]
+        self.assertEqual(len(invalidation), 1)
+        self.assertIn("Persisted source or execution evidence changed", invalidation[0].payload["reason"])
+
+    def test_review_transaction_rejects_incomplete_verified_artifact_set(self) -> None:
+        from imperium_thirdus.controller import _execution_review_snapshot, _safe_json
+
+        workspace = self.root / "artifact-workspace"
+        workspace.mkdir()
+        objective, first = self.store.create_objective_with_execution(
+            "contract", ["AC1: verify deliverable"], str(workspace), None
+        )
+        self.store.set_execution_status(first.id, ExecutionStatus.COMPLETED, result="ready")
+        artifact_path = workspace / "plan.md"
+        artifact_path.write_text("verified plan", encoding="utf-8")
+        self.store.add_artifact(
+            first.id, str(artifact_path), "deliverable", "test",
+            hashlib.sha256(artifact_path.read_bytes()).hexdigest(),
+        )
+        self.store.require_review(objective.id)
+        reviewer = self.store.create_followup_execution(
+            objective.id, str(workspace), "strategerium", kind="review"
+        )
+        self.store.set_execution_status(reviewer.id, ExecutionStatus.COMPLETED, result="PASS")
+        controller = ThirdusController(
+            self.store, FakeRuntime(), FakeRegistry(Capability("strategerium", "test", "test")),
+            event_rules=[],
+        )
+        basis = controller._review_objective_snapshot(
+            objective, [self.store.get_execution(first.id)]
+        )
+        self.assertEqual(len(basis["current_artifacts"]), 1)
+        basis["current_artifacts"] = []
+        basis_sha256 = hashlib.sha256(_safe_json(basis).encode("utf-8")).hexdigest()
+        self.store.append_event({
+            "execution_id": reviewer.id,
+            "event_key": f"assignment-prepared:{reviewer.id}",
+            "method": "execution.assignment_prepared",
+            "source": "test_fixture",
+            "payload": {"followup_kind": "review", "capability_id": "strategerium",
+                        "review_snapshot": basis, "review_snapshot_sha256": basis_sha256},
+        })
+        contract_sha256 = hashlib.sha256(_safe_json({
+            "original_request": objective.original_request,
+            "requirements": objective.requirements,
+            "workspace": objective.workspace,
+        }).encode("utf-8")).hexdigest()
+        executions = self.store.list_executions(objective.id)
+        with self.assertRaisesRegex(ValueError, "Review assignment basis"):
+            self.store.record_objective_review(
+                objective.id, reviewer.id, "accepted",
+                {"contract_sha256": contract_sha256, "review_snapshot_sha256": basis_sha256},
+                [item.id for item in executions], _execution_review_snapshot(executions),
+                basis["current_artifacts"], basis["artifact_history"], basis,
+            )
+
     def test_read_only_store_reads_existing_state_without_initialization_or_writes(self) -> None:
         objective = self.store.create_objective("request", ["criterion"], str(self.root))
         read_only = StateStore(self.store.database, read_only=True)
@@ -129,6 +330,32 @@ class ThirdusStoreTests(unittest.TestCase):
             StateStore(missing, read_only=True)
         self.assertFalse(missing.exists())
         self.assertFalse(missing.parent.exists())
+
+    def test_read_only_store_can_inspect_pre_acceptance_schema_without_migration(self) -> None:
+        database = self.root / "schema-v3.sqlite3"
+        with sqlite3.connect(database) as db:
+            db.executescript(
+                """CREATE TABLE objectives (
+                       id TEXT PRIMARY KEY, original_request TEXT NOT NULL,
+                       requirements_json TEXT NOT NULL, workspace TEXT NOT NULL, status TEXT NOT NULL,
+                       investigate_on_completion INTEGER NOT NULL DEFAULT 0,
+                       investigation_authorized INTEGER NOT NULL DEFAULT 0,
+                       investigation_authorization_id TEXT, result TEXT,
+                       created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+                   CREATE TABLE executions (
+                       id TEXT PRIMARY KEY, objective_id TEXT NOT NULL, created_at TEXT NOT NULL);
+                   CREATE TABLE decisions (
+                       id TEXT PRIMARY KEY, objective_id TEXT NOT NULL, created_at TEXT NOT NULL);
+                   INSERT INTO objectives VALUES
+                       ('obj-v3','legacy','[]','C:/workspace','completed',0,0,NULL,NULL,'now','now');
+                   PRAGMA user_version=3;"""
+            )
+        read_only = StateStore(database, read_only=True)
+        objective = read_only.get_objective("obj-v3")
+        self.assertFalse(objective.acceptance_required)
+        self.assertEqual(objective.acceptance_status, "not_required")
+        with read_only._connect() as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
 
     def test_event_deduplication_and_payload_integrity(self) -> None:
         objective = self.store.create_objective("request", ["criterion"], str(self.root))
@@ -232,7 +459,7 @@ class ThirdusStoreTests(unittest.TestCase):
         self.assertIn("investigation_authorized", columns)
         self.assertNotIn("contract_id", columns)
         self.assertNotIn("contract_approved", columns)
-        self.assertEqual(schema_version, 3)
+        self.assertEqual(schema_version, 4)
 
     def test_related_status_updates_roll_back_as_one_transaction(self) -> None:
         objective = self.store.create_objective("request", ["criterion"], str(self.root))
@@ -1691,8 +1918,8 @@ class IsolationAndDispatchTests(unittest.IsolatedAsyncioTestCase):
             controller._execute(second_execution.id, "Count three items.", None),
         )
         await asyncio.sleep(0)
-        first_turn = f"turn-thread-1"
-        second_turn = f"turn-thread-2"
+        first_turn = "turn-thread-1"
+        second_turn = "turn-thread-2"
         try:
             await asyncio.wait_for(
                 asyncio.gather(runtime.started[first_turn].wait(), runtime.started[second_turn].wait()),
@@ -2112,7 +2339,1160 @@ class IsolationAndDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snapshot["coverage"]["turn_history"], "complete")
         self.assertEqual(snapshot["coverage"]["child_thread_enumeration"], "complete")
         self.assertIn("child", snapshot["coverage"]["recovered_threads"])
+        self.assertEqual(snapshot["thread_turns"]["child"][0]["status"], "completed")
         self.assertTrue(any(event["thread_id"] == "child" for event in snapshot["events"]))
+
+    async def test_full_child_thread_page_without_cursor_is_partial_coverage(self) -> None:
+        class FullPageRuntime(CodexRuntime):
+            async def _app_server_request(self, method: str, params: dict[str, object]) -> object:
+                if method == "thread/read":
+                    return {"thread": {"id": "root", "status": "idle"}}
+                if method == "thread/turns/list":
+                    return {"data": [], "nextCursor": None}
+                if method == "thread/list" and params.get("parentThreadId") == "root":
+                    return {
+                        "data": [{"id": f"child-{index}", "parentThreadId": "root"}
+                                 for index in range(100)],
+                        "nextCursor": None,
+                    }
+                if method == "thread/list":
+                    return {"data": [], "nextCursor": None}
+                raise AssertionError((method, params))
+
+        snapshot = await FullPageRuntime().inspect_thread("root")
+        self.assertEqual(snapshot["coverage"]["child_thread_enumeration"], "partial")
+        self.assertTrue(any("thread/list reached its page limit" in warning
+                            for warning in snapshot["coverage"]["warnings"]))
+
+
+class FunctionalRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.workspace = self.root / "workspace"
+        self.workspace.mkdir()
+        self.store = StateStore(self.root / "state.sqlite3")
+
+    async def asyncTearDown(self) -> None:
+        self.temp.cleanup()
+
+    async def test_child_history_retries_with_same_event_count_keep_changed_coverage(self) -> None:
+        class ChangingHistoryRuntime(FakeRuntime):
+            def __init__(self) -> None:
+                super().__init__()
+                self.call_count = 0
+
+            async def inspect_thread(self, thread_id: str) -> dict[str, object]:
+                child_thread_id = f"child-{self.call_count}"
+                event = {
+                    "thread_id": child_thread_id,
+                    "turn_id": "child-turn",
+                    "sequence": 0,
+                    "event_key": "stable-app-server-event-id",
+                    "method": "appServer/recoveredItem",
+                    "source": "app_server_recovery",
+                    "payload": {"item": {
+                        "id": f"child-message-{self.call_count}",
+                        "type": "agentMessage",
+                        "text": f"independent evidence {self.call_count}",
+                    }},
+                }
+                coverage = {
+                    "turn_history": "complete",
+                    "child_thread_enumeration": "complete",
+                    "recovered_threads": [thread_id, child_thread_id],
+                    "warnings": [f"coverage-version-{self.call_count}"],
+                }
+                self.call_count += 1
+                return {"status": "idle", "turns": [], "events": [event], "coverage": coverage}
+
+        _objective, execution = self.store.create_objective_with_execution(
+            "request", ["criterion"], str(self.workspace), None
+        )
+        runtime = ChangingHistoryRuntime()
+        controller = ThirdusController(
+            self.store, runtime, FakeRegistry(Capability("x", "p", "d")), event_rules=[]
+        )
+
+        await controller._capture_child_history(execution.id, "root-thread")
+        await controller._capture_child_history(execution.id, "root-thread")
+
+        events = [event for event in self.store.list_events(execution.id)
+                  if event.method == "execution.child_history_coverage"]
+        self.assertEqual(len(events), 2)
+        self.assertEqual(events[0].payload["child_threads"], ["child-0"])
+        self.assertEqual(events[1].payload["child_threads"], ["child-1"])
+        self.assertEqual(events[0].payload["child_event_count"], events[1].payload["child_event_count"])
+
+    async def test_child_history_retry_preserves_changed_payload_for_same_server_event_id(self) -> None:
+        class RewrittenHistoryRuntime(FakeRuntime):
+            def __init__(self) -> None:
+                super().__init__()
+                self.call_count = 0
+
+            async def inspect_thread(self, thread_id: str) -> dict[str, object]:
+                event = {
+                    "thread_id": "stable-child-thread",
+                    "turn_id": "stable-child-turn",
+                    "sequence": 1,
+                    "event_key": "stable-app-server-event-id",
+                    "method": "appServer/recoveredItem",
+                    "source": "app_server_recovery",
+                    "payload": {"item": {
+                        "id": "stable-message-id", "type": "agentMessage",
+                        "text": f"corrected child payload {min(self.call_count, 1)}",
+                    }},
+                }
+                self.call_count += 1
+                return {
+                    "status": "idle", "turns": [], "events": [event],
+                    "coverage": {
+                        "turn_history": "complete", "child_thread_enumeration": "complete",
+                        "recovered_threads": [thread_id, "stable-child-thread"], "warnings": [],
+                    },
+                }
+
+        _objective, execution = self.store.create_objective_with_execution(
+            "request", ["preserve updated independent evidence"], str(self.workspace), None
+        )
+        controller = ThirdusController(
+            self.store, RewrittenHistoryRuntime(), FakeRegistry(Capability("x", "p", "d")),
+            event_rules=[],
+        )
+        await controller._capture_child_history(execution.id, "root-thread")
+        await controller._capture_child_history(execution.id, "root-thread")
+        await controller._capture_child_history(execution.id, "root-thread")
+
+        child_events = [event for event in self.store.list_events(execution.id)
+                        if event.method == "appServer/recoveredItem"]
+        self.assertEqual(len(child_events), 2)
+        self.assertEqual(
+            [event.payload["item"]["text"] for event in child_events],
+            ["corrected child payload 0", "corrected child payload 1"],
+        )
+
+    async def test_terminal_receipt_survives_workspace_scan_failure(self) -> None:
+        from unittest.mock import patch
+
+        class CompletedRuntime(FakeRuntime):
+            async def stream(self, turn: RuntimeTurn):
+                yield {
+                    "thread_id": turn.thread_id,
+                    "turn_id": turn.turn_id,
+                    "sequence": 1,
+                    "method": "turn/completed",
+                    "source": "sdk_stream",
+                    "payload": {"turn": {"status": "completed"}},
+                }
+
+        objective, execution = self.store.create_objective_with_execution(
+            "request", ["criterion"], str(self.workspace), None
+        )
+        controller = ThirdusController(
+            self.store, CompletedRuntime(), FakeRegistry(Capability("x", "p", "d")), event_rules=[]
+        )
+        controller._capture_workspace_baseline(execution.id)
+
+        with patch.object(
+            controller, "_scan_workspace",
+            side_effect=ValueError("workspace root is a symlink or junction"),
+        ):
+            await controller._consume_turn(execution.id, RuntimeTurn("thread-1", "turn-1", None))
+
+        self.assertEqual(self.store.get_execution(execution.id).status, ExecutionStatus.COMPLETED)
+        events = self.store.list_events(execution.id)
+        self.assertTrue(any(event.method == "execution.terminal" for event in events))
+        reconciliation = [event for event in events if event.method == "execution.workspace_reconciled"]
+        self.assertEqual(reconciliation[-1].payload["status"], "partial")
+        self.assertIn("symlink or junction", reconciliation[-1].payload["coverage"]["warnings"][0])
+        self.assertEqual(objective.id, self.store.get_execution(execution.id).objective_id)
+
+    async def test_terminal_receipt_survives_root_change_after_workspace_scan(self) -> None:
+        from unittest.mock import patch
+
+        class CompletedRuntime(FakeRuntime):
+            async def stream(self, turn: RuntimeTurn):
+                yield {
+                    "thread_id": turn.thread_id,
+                    "turn_id": turn.turn_id,
+                    "sequence": 1,
+                    "method": "turn/completed",
+                    "source": "sdk_stream",
+                    "payload": {"turn": {"status": "completed"}},
+                }
+
+        objective, execution = self.store.create_objective_with_execution(
+            "request", ["criterion"], str(self.workspace), None
+        )
+        controller = ThirdusController(
+            self.store, CompletedRuntime(), FakeRegistry(Capability("x", "p", "d")), event_rules=[]
+        )
+        controller._capture_workspace_baseline(execution.id)
+        original_resolve = controller._resolve_workspace_root
+        resolution_calls = 0
+
+        def resolve_then_fail(path: Path) -> Path:
+            nonlocal resolution_calls
+            resolution_calls += 1
+            if resolution_calls == 2:
+                raise ValueError("workspace root changed to a junction after scan")
+            return original_resolve(path)
+
+        with patch.object(controller, "_resolve_workspace_root", side_effect=resolve_then_fail):
+            await controller._consume_turn(execution.id, RuntimeTurn("thread-1", "turn-1", None))
+
+        self.assertEqual(resolution_calls, 2)
+        self.assertEqual(self.store.get_execution(execution.id).status, ExecutionStatus.COMPLETED)
+        events = self.store.list_events(execution.id)
+        self.assertTrue(any(event.method == "execution.terminal" for event in events))
+        reconciliation = [event for event in events if event.method == "execution.workspace_reconciled"]
+        self.assertEqual(reconciliation[-1].payload["status"], "partial")
+        self.assertIn("changed to a junction", reconciliation[-1].payload["coverage"]["warnings"][0])
+        self.assertEqual(objective.id, self.store.get_execution(execution.id).objective_id)
+
+    async def test_recovery_continues_after_a_workspace_disappears(self) -> None:
+        class CompletedRuntime(FakeRuntime):
+            async def start(self) -> dict[str, str]:
+                return {"auth_mode": "chatgpt"}
+
+            async def inspect_thread(self, thread_id: str) -> dict[str, object]:
+                self.inspected.append(thread_id)
+                return {
+                    "status": "loaded",
+                    "turns": [{"id": f"{thread_id}-turn", "status": "completed"}],
+                    "events": [],
+                    "coverage": {"turn_history": "complete"},
+                }
+
+        invalid_workspace = self.root / "disappeared-workspace"
+        healthy_workspace = self.root / "healthy-workspace"
+        invalid_workspace.mkdir()
+        healthy_workspace.mkdir()
+        invalid_objective, invalid_execution = self.store.create_objective_with_execution(
+            "invalid workspace request", ["criterion"], str(invalid_workspace), None
+        )
+        healthy_objective, healthy_execution = self.store.create_objective_with_execution(
+            "healthy workspace request", ["criterion"], str(healthy_workspace), None
+        )
+        controller = ThirdusController(
+            self.store, CompletedRuntime(), FakeRegistry(Capability("x", "p", "d")), event_rules=[]
+        )
+        for execution in (invalid_execution, healthy_execution):
+            controller._capture_workspace_baseline(execution.id)
+            self.store.set_execution_runtime(execution.id, f"thread-{execution.id}", "prior-turn")
+            self.store.set_execution_status(execution.id, ExecutionStatus.RECOVERABLE)
+        invalid_workspace.rmdir()
+
+        await controller.start()
+
+        self.assertEqual(self.store.get_execution(invalid_execution.id).status, ExecutionStatus.COMPLETED)
+        self.assertEqual(self.store.get_execution(healthy_execution.id).status, ExecutionStatus.COMPLETED)
+        invalid_events = self.store.list_events(invalid_execution.id)
+        warning = next(event for event in invalid_events if event.method == "execution.workspace_reconciled")
+        self.assertEqual(warning.payload["status"], "partial")
+        self.assertTrue(any(event.method == "execution.terminal" for event in invalid_events))
+        healthy_events = self.store.list_events(healthy_execution.id)
+        self.assertTrue(any(event.method == "execution.workspace_reconciled" for event in healthy_events))
+        self.assertTrue(any(event.method == "execution.terminal" for event in healthy_events))
+        self.assertEqual(
+            controller.runtime.inspected,
+            [f"thread-{invalid_execution.id}", f"thread-{healthy_execution.id}"],
+        )
+        self.assertEqual(invalid_objective.id, self.store.get_execution(invalid_execution.id).objective_id)
+        self.assertEqual(healthy_objective.id, self.store.get_execution(healthy_execution.id).objective_id)
+        await controller.stop()
+
+    async def test_normal_completion_recovers_child_evidence_and_shell_artifacts(self) -> None:
+        class Runtime(GatedRuntime):
+            def __init__(self, workspace: Path) -> None:
+                super().__init__()
+                self.workspace = workspace
+
+            async def stream(self, turn: RuntimeTurn):
+                artifact = self.workspace / "shell-created.md"
+                artifact.write_text("created by command", encoding="utf-8")
+                yield {
+                    "thread_id": turn.thread_id,
+                    "turn_id": turn.turn_id,
+                    "sequence": 1,
+                    "method": "turn/completed",
+                    "source": "sdk_stream",
+                    "payload": {"turn": {"status": "completed"}},
+                }
+
+            async def inspect_thread(self, thread_id: str) -> dict[str, object]:
+                return {
+                    "thread_id": thread_id,
+                    "status": "idle",
+                    "turns": [{"id": "turn-thread-1", "status": "completed"}],
+                    "thread_turns": {
+                        thread_id: [{"id": "turn-thread-1", "status": "completed"}],
+                        "rules-child": [{"id": "rules-turn", "status": "completed"}],
+                    },
+                    "events": [{
+                        "thread_id": "rules-child", "turn_id": "rules-turn", "sequence": 0,
+                        "event_key": "recovery:rules-child:rules-turn:review-message",
+                        "method": "appServer/recoveredItem", "source": "app_server_recovery",
+                        "payload": {"turn_status": "completed", "item": {
+                            "id": "review-message", "type": "agentMessage", "text": "Independent review complete."}},
+                    }],
+                    "coverage": {
+                        "turn_history": "complete", "child_thread_enumeration": "complete",
+                        "recovered_threads": [thread_id, "rules-child"], "warnings": [],
+                    },
+                }
+
+        runtime = Runtime(self.workspace)
+        controller = ThirdusController(
+            self.store, runtime, FakeRegistry(Capability("strategerium", "skill", "strategy")), event_rules=[]
+        )
+        controller.auth = {"auth_mode": "chatgpt"}
+        receipt = await controller.commission("prepare", [], self.workspace)
+        await controller.wait_for_local_tasks()
+
+        execution = self.store.get_execution(receipt["execution_id"])
+        events = self.store.list_events(execution.id)
+        artifacts = self.store.list_artifacts(execution.id)
+        self.assertTrue(any(event.thread_id == "rules-child" for event in events))
+        self.assertTrue(any(Path(row["path"]).name == "shell-created.md" for row in artifacts))
+        self.assertTrue(any(event.method == "execution.workspace_reconciled" for event in events))
+        await controller.stop()
+
+    async def test_explicit_artifact_registration_and_retrieval_verify_integrity(self) -> None:
+        objective, execution = self.store.create_objective_with_execution(
+            "preserve file", [], str(self.workspace), None
+        )
+        deliverable = self.workspace / "deliverable.md"
+        deliverable.write_text("approved evidence", encoding="utf-8")
+        digest = hashlib.sha256(deliverable.read_bytes()).hexdigest()
+        controller = ThirdusController(
+            self.store, FakeRuntime(), FakeRegistry(Capability("x", "p", "d")), event_rules=[]
+        )
+
+        artifact_id = controller.register_artifact(
+            execution.id, str(deliverable), expected_sha256=digest
+        )
+        result = await controller.get_artifact(artifact_id)
+        self.assertEqual(result["sha256"], digest)
+        self.assertEqual(result["content_utf8"], "approved evidence")
+        deliverable.write_text("tampered", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "integrity"):
+            await controller.get_artifact(artifact_id)
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            controller.register_artifact(execution.id, str(deliverable), expected_sha256=digest)
+        self.assertEqual(objective.id, self.store.get_execution(execution.id).objective_id)
+
+    async def test_deleted_file_change_is_evidence_not_an_unverifiable_artifact(self) -> None:
+        _, execution = self.store.create_objective_with_execution(
+            "track a deletion", ["AC1: Preserve event evidence"], str(self.workspace), None
+        )
+        removed = self.workspace / "removed.md"
+        event = {
+            "thread_id": "thread-delete", "turn_id": "turn-delete", "sequence": 1,
+            "event_key": "delete-item", "method": "item/started", "source": "sdk_stream",
+            "payload": {"item": {"id": "delete-item", "type": "fileChange", "changes": [
+                {"path": str(removed), "kind": "delete"},
+            ]}},
+        }
+        self.store.append_event({"execution_id": execution.id, **event})
+        controller = ThirdusController(
+            self.store, FakeRuntime(), FakeRegistry(Capability("x", "p", "d")), event_rules=[]
+        )
+
+        controller._capture_artifacts(execution.id, event)
+        self.assertEqual(self.store.list_artifacts(execution.id), [])
+        persisted = self.store.list_events(execution.id)
+        self.assertEqual(persisted[0].payload["item"]["changes"][0]["kind"], "delete")
+
+        outside = self.root / "outside.md"
+        outside.write_text("outside the authorized workspace", encoding="utf-8")
+        outside_event = {
+            **event, "event_key": "outside-item", "sequence": 2,
+            "payload": {"item": {"id": "outside-item", "type": "fileChange", "changes": [
+                {"path": str(outside), "kind": "update"},
+            ]}},
+        }
+        self.store.append_event({"execution_id": execution.id, **outside_event})
+        controller._capture_artifacts(execution.id, outside_event)
+        self.assertEqual(self.store.list_artifacts(execution.id), [])
+
+        # Legacy versions registered delete events as hashless artifact rows. Keep
+        # those inspectable for audit, but exclude them from deliverable snapshots.
+        legacy_id = self.store.add_artifact(
+            execution.id, str(removed), "delete", "sdk_file_change", None
+        )
+        self.assertEqual(self.store.list_artifacts(execution.id), [])
+        self.assertEqual(self.store.list_artifacts(execution.id, include_deletions=True)[0]["id"], legacy_id)
+
+    async def test_review_cannot_accept_a_prior_artifact_version_reverted_after_assignment(self) -> None:
+        class Runtime(GatedRuntime):
+            verdict_text = (
+                "Criterion Results:\n- AC1: PASS\n- R1: PASS\n"
+                "Intent Fidelity: PASS\nTerminal Judgment: COMPLETE"
+            )
+
+            async def start(self) -> dict[str, object]:
+                return {"auth_mode": "chatgpt"}
+
+            async def begin_turn(self, thread: RuntimeThread, _prompt: str, _capability=None) -> RuntimeTurn:
+                return RuntimeTurn(thread.id, f"turn-{thread.id}", None)
+
+            async def stream(self, turn: RuntimeTurn):
+                yield {
+                    "thread_id": turn.thread_id, "turn_id": turn.turn_id, "sequence": 1,
+                    "method": "turn/completed", "source": "sdk_stream",
+                    "payload": {"turn": {"status": "completed"}},
+                }
+
+            async def inspect_thread(self, thread_id: str) -> dict[str, object]:
+                child_thread_id = f"review-child-{thread_id}"
+                return {
+                    "thread_id": thread_id, "status": "idle",
+                    "turns": [{"id": f"turn-{thread_id}", "status": "completed"}],
+                    "thread_turns": {
+                        thread_id: [{"id": f"turn-{thread_id}", "status": "completed"}],
+                        child_thread_id: [{"id": "review-turn", "status": "completed"}],
+                    },
+                    "events": [{
+                        "thread_id": child_thread_id, "turn_id": "review-turn", "sequence": 0,
+                        "event_key": f"recovery:{child_thread_id}:review-turn:verdict",
+                        "method": "appServer/recoveredItem", "source": "app_server_recovery",
+                        "payload": {"turn_status": "completed", "item": {
+                            "id": "verdict", "type": "agentMessage", "text": self.verdict_text}},
+                    }],
+                    "coverage": {
+                        "turn_history": "complete", "child_thread_enumeration": "complete",
+                        "recovered_threads": [thread_id, child_thread_id], "warnings": [],
+                    },
+                }
+
+        runtime = Runtime()
+        capability = Capability("strategerium", "skill", "strategy")
+        controller = ThirdusController(
+            self.store, runtime, FakeRegistry(capability), event_rules=[]
+        )
+        controller.auth = {"auth_mode": "chatgpt"}
+        objective, first = self.store.create_objective_with_execution(
+            "Objective: verify the current registered plan.\nAcceptance criteria:\n- AC1: plan evidence is current.",
+            ["Rules Lawyer review is complete and evidence-based."], str(self.workspace), None,
+        )
+        self.store.set_execution_status(first.id, ExecutionStatus.COMPLETED, result="READY FOR REVIEW")
+        plan = self.workspace / "plan.md"
+        plan.write_text("version A", encoding="utf-8")
+        controller.register_artifact(
+            first.id, str(plan), expected_sha256=hashlib.sha256(plan.read_bytes()).hexdigest()
+        )
+        plan.write_text("version B", encoding="utf-8")
+        controller.register_artifact(
+            first.id, str(plan), expected_sha256=hashlib.sha256(plan.read_bytes()).hexdigest()
+        )
+        controller.require_review(objective.id, reason="Verify the current artifact snapshot.")
+        review = await controller.continue_objective(
+            objective.id, capability_id="strategerium", kind="review",
+            assignment="Independently verify the exact current plan and contract.",
+        )
+        await controller.wait_for_local_tasks()
+        reviewer_id = review["execution_id"]
+        prepared = [event for event in self.store.list_events(reviewer_id)
+                    if event.method == "execution.assignment_prepared"]
+        self.assertEqual(len(prepared), 1)
+        snapshot_hash = prepared[0].payload["review_snapshot_sha256"]
+        self.assertEqual(len(snapshot_hash), 64)
+
+        plan.write_text("version A", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "snapshot changed after review assignment"):
+            await controller.record_review(
+                objective.id, reviewer_id,
+                reviewer_thread_id=f"review-child-{self.store.get_execution(reviewer_id).thread_id}",
+                outcome="accepted", rationale="Rules Lawyer reported PASS for the assigned version B.",
+            )
+        self.assertEqual(self.store.get_objective(objective.id).acceptance_status, "pending_review")
+        self.assertFalse(any(event.method == "objective.review_recorded"
+                             for event in self.store.list_events(reviewer_id)))
+
+        plan.write_text("version B", encoding="utf-8")
+        accepted = await controller.record_review(
+            objective.id, reviewer_id,
+            reviewer_thread_id=f"review-child-{self.store.get_execution(reviewer_id).thread_id}",
+            outcome="accepted", rationale="The recorded Rules Lawyer verdict matches the assigned version B.",
+        )
+        self.assertEqual(accepted["acceptance_status"], "accepted")
+        record = next(event for event in self.store.list_events(reviewer_id)
+                      if event.method == "objective.review_recorded")
+        self.assertEqual(record.payload["review_snapshot_sha256"], snapshot_hash)
+        await controller.stop()
+
+    async def test_review_persists_child_verdict_after_root_evidence_exceeds_first_page(self) -> None:
+        verdict = (
+            "Criterion Results:\n- AC1: PASS\n- R1: NOT PROVEN\n"
+            "Intent Fidelity: PASS\nTerminal Judgment: REPAIR REQUIRED"
+        )
+
+        class Runtime(GatedRuntime):
+            inspect_count = 0
+
+            async def start(self) -> dict[str, object]:
+                return {"auth_mode": "chatgpt"}
+
+            async def begin_turn(self, thread: RuntimeThread, _prompt: str, _capability=None) -> RuntimeTurn:
+                return RuntimeTurn(thread.id, "root-turn", None)
+
+            async def stream(self, turn: RuntimeTurn):
+                yield {
+                    "thread_id": turn.thread_id, "turn_id": turn.turn_id, "sequence": 1,
+                    "method": "turn/completed", "source": "sdk_stream",
+                    "payload": {"turn": {"status": "completed"}},
+                }
+
+            async def inspect_thread(self, thread_id: str) -> dict[str, object]:
+                self.inspect_count += 1
+                child_thread_id = "rules-lawyer-child"
+                final_event = {
+                    "thread_id": child_thread_id, "turn_id": "child-turn", "sequence": 1,
+                    "event_key": "child-final-answer", "method": "appServer/recoveredItem",
+                    "source": "app_server_recovery",
+                    "payload": {"item": {"id": "child-final", "type": "agentMessage",
+                                          "phase": "final_answer", "text": verdict}},
+                }
+                return {
+                    "thread_id": thread_id, "status": "idle",
+                    "turns": [{"id": "root-turn", "status": "completed"}],
+                    "thread_turns": {
+                        thread_id: [{"id": "root-turn", "status": "completed"}],
+                        child_thread_id: [{"id": "child-turn", "status": "completed"}],
+                    },
+                    # Completion reconciliation learns child ownership first. The
+                    # complete child transcript is returned during review recording.
+                    "events": [] if self.inspect_count == 1 else [final_event],
+                    "coverage": {
+                        "turn_history": "complete", "child_thread_enumeration": "complete",
+                        "recovered_threads": [thread_id, child_thread_id], "warnings": [],
+                    },
+                }
+
+        runtime = Runtime()
+        capability = Capability("strategerium", "skill", "strategy")
+        controller = ThirdusController(self.store, runtime, FakeRegistry(capability), event_rules=[])
+        controller.auth = {"auth_mode": "chatgpt"}
+        objective, first = self.store.create_objective_with_execution(
+            "Objective: verify an existing plan.\nAcceptance criteria:\n- AC1: verify it.",
+            ["R1: record the independent verdict."], str(self.workspace), None,
+        )
+        self.store.set_execution_status(first.id, ExecutionStatus.COMPLETED, result="READY FOR REVIEW")
+        controller.require_review(objective.id, reason="Independent review required.")
+        receipt = await controller.continue_objective(
+            objective.id, capability_id="strategerium", kind="review",
+            assignment="Review the plan and use a separate Rules Lawyer child.",
+        )
+        await controller.wait_for_local_tasks()
+        reviewer = self.store.get_execution(receipt["execution_id"])
+
+        # Simulate a review thread with more than one evidence page of root
+        # telemetry before the child transcript is reconciled.
+        for sequence in range(110):
+            self.store.append_event({
+                "execution_id": reviewer.id,
+                "event_key": f"test-root-telemetry-{sequence}",
+                "thread_id": reviewer.thread_id,
+                "turn_id": reviewer.turn_id,
+                "sequence": sequence,
+                "method": "test.telemetry",
+                "source": "test_fixture",
+                "payload": {"sequence": sequence},
+            })
+
+        recorded = await controller.record_review(
+            objective.id, reviewer.id, reviewer_thread_id="rules-lawyer-child",
+            outcome="changes_requested", rationale="The independent review did not prove R1.",
+        )
+        self.assertEqual(recorded["acceptance_status"], "changes_requested")
+        self.assertTrue(any(
+            event.thread_id == "rules-lawyer-child" and event.turn_id == "child-turn"
+            and event.payload.get("item", {}).get("text") == verdict
+            for event in self.store.list_events(reviewer.id, after_id=0, limit=1000)
+        ))
+        await controller.stop()
+
+    async def test_review_acceptance_is_append_only_and_followup_invalidates_it(self) -> None:
+        class Runtime(GatedRuntime):
+            def __init__(self) -> None:
+                super().__init__()
+                self.prompts: list[str] = []
+                self.verdict_text = (
+                    "Criterion Results:\n- R1: NOT PROVEN\n"
+                    "Intent Fidelity: PASS\nTerminal Judgment: BLOCKED"
+                )
+
+            async def start(self) -> dict[str, object]:
+                return {"auth_mode": "chatgpt"}
+
+            async def begin_turn(self, thread: RuntimeThread, prompt: str, _capability=None) -> RuntimeTurn:
+                self.prompts.append(prompt)
+                return RuntimeTurn(thread.id, f"turn-{thread.id}", None)
+
+            async def stream(self, turn: RuntimeTurn):
+                yield {
+                    "thread_id": turn.thread_id, "turn_id": turn.turn_id, "sequence": 1,
+                    "method": "turn/completed", "source": "sdk_stream",
+                    "payload": {"turn": {"status": "completed"}},
+                }
+
+            async def inspect_thread(self, thread_id: str) -> dict[str, object]:
+                child_thread_id = f"review-child-{thread_id}"
+                return {
+                    "thread_id": thread_id, "status": "idle",
+                    "turns": [{"id": f"turn-{thread_id}", "status": "completed"}],
+                    "thread_turns": {
+                        thread_id: [{"id": f"turn-{thread_id}", "status": "completed"}],
+                        child_thread_id: [{"id": "review-turn", "status": "completed"}],
+                    },
+                    "events": [{
+                        "thread_id": child_thread_id, "turn_id": "review-turn", "sequence": 0,
+                        "event_key": f"recovery:{child_thread_id}:review-turn:verdict",
+                        "method": "appServer/recoveredItem", "source": "app_server_recovery",
+                        "payload": {"turn_status": "completed", "item": {
+                            "id": "verdict", "type": "agentMessage", "text": self.verdict_text}},
+                    }],
+                    "coverage": {
+                        "turn_history": "complete", "child_thread_enumeration": "complete",
+                        "recovered_threads": [thread_id, child_thread_id], "warnings": [],
+                    },
+                }
+
+        runtime = Runtime()
+        capability = Capability("strategerium", "skill", "strategy")
+        controller = ThirdusController(self.store, runtime, FakeRegistry(capability), event_rules=[])
+        controller.auth = {"auth_mode": "chatgpt"}
+        original = "ORIGINAL_APPROVED_CONTRACT"
+        objective, first = self.store.create_objective_with_execution(original, ["AC1"], str(self.workspace), None)
+        self.store.set_execution_status(first.id, ExecutionStatus.COMPLETED, result="READY FOR REVIEW")
+        plan = self.workspace / "plan.md"
+        plan.write_text("reviewed content", encoding="utf-8")
+        controller.register_artifact(
+            first.id, str(plan), expected_sha256=hashlib.sha256(plan.read_bytes()).hexdigest()
+        )
+        # Old controller builds left deletion events as hashless artifact rows;
+        # they must not prevent acceptance of the actual deliverable.
+        self.store.add_artifact(
+            first.id, str(self.workspace / "obsolete.md"), "delete", "sdk_file_change", None
+        )
+        controller.require_review(objective.id, reason="Existing approved contract requires independent review.")
+
+        receipt = await controller.continue_objective(
+            objective.id, capability_id="strategerium", kind="review",
+            assignment="Inspect the existing deliverable and use a native Codex child for Rules Lawyer review.",
+        )
+        await controller.wait_for_local_tasks()
+        reviewer = self.store.get_execution(receipt["execution_id"])
+        objective_after_work = self.store.get_objective(objective.id)
+        self.assertEqual(objective_after_work.original_request, original)
+        self.assertEqual(objective_after_work.acceptance_status, "pending_review")
+        self.assertEqual(objective_after_work.execution_ids, (first.id, reviewer.id))
+        self.assertIn(original, runtime.prompts[0])
+        self.assertIn("AC1", runtime.prompts[0])
+        self.assertIn("separate native Codex child agent", runtime.prompts[0])
+        self.assertNotIn("do not perform those controller duties", runtime.prompts[0])
+
+        blocked = await controller.record_review(
+            objective.id, reviewer.id, reviewer_thread_id=f"review-child-{reviewer.thread_id}", outcome="blocked",
+            rationale="The Rules Lawyer could not prove the criterion.",
+        )
+        self.assertEqual(blocked["acceptance_status"], "blocked")
+        # A failed contradictory disposition must not mutate the persisted review state.
+        # A new follow-up resets acceptance to pending while preserving the original contract.
+        await controller.continue_objective(
+            objective.id, capability_id="strategerium", kind="correction",
+            assignment="Prepare the deliverable for another independent review.",
+        )
+        await controller.wait_for_local_tasks()
+        runtime.verdict_text = (
+            "Criterion Results:\n- R1: NOT PROVEN\n"
+            "Intent Fidelity: PASS\nTerminal Judgment: REPAIR REQUIRED"
+        )
+        second_review = await controller.continue_objective(
+            objective.id, capability_id="strategerium", kind="review",
+            assignment="Recheck the same contract using a Rules Lawyer child.",
+        )
+        await controller.wait_for_local_tasks()
+        with self.assertRaisesRegex(ValueError, "contradicts"):
+            await controller.record_review(
+                objective.id, second_review["execution_id"],
+                reviewer_thread_id=f"review-child-{self.store.get_execution(second_review['execution_id']).thread_id}",
+                outcome="accepted", rationale="A not-proven criterion cannot be accepted.",
+            )
+        requested = await controller.record_review(
+            objective.id, second_review["execution_id"],
+            reviewer_thread_id=f"review-child-{self.store.get_execution(second_review['execution_id']).thread_id}",
+            outcome="changes_requested", rationale="The persisted Rules Lawyer verdict requires repair.",
+        )
+        self.assertEqual(requested["acceptance_status"], "changes_requested")
+        await controller.continue_objective(
+            objective.id, capability_id="strategerium", kind="correction",
+            assignment="Address the Rules Lawyer's requested evidence correction.",
+        )
+        await controller.wait_for_local_tasks()
+        runtime.verdict_text = (
+            "Criterion Results:\n- R1: PASS\n"
+            "Intent Fidelity: PASS\nTerminal Judgment: COMPLETE"
+        )
+        accepted_review = await controller.continue_objective(
+            objective.id, capability_id="strategerium", kind="review",
+            assignment="Independently verify the corrected deliverable under the same contract.",
+        )
+        await controller.wait_for_local_tasks()
+        accepted_thread_id = self.store.get_execution(accepted_review["execution_id"]).thread_id
+        accepted = await controller.record_review(
+            objective.id, accepted_review["execution_id"],
+            reviewer_thread_id=f"review-child-{accepted_thread_id}", outcome="accepted",
+            rationale="The independently persisted Rules Lawyer verdict accepts the existing contract.",
+        )
+        self.assertEqual(accepted["acceptance_status"], "accepted")
+        self.assertFalse(any(row["kind"] == "delete" for row in
+                             (await controller.get_objective(objective.id))["artifacts"]))
+        self.assertIn("review_event_id", accepted)
+        review_history = [event for event in self.store.list_events(accepted_review["execution_id"])
+                          if event.method == "objective.review_recorded"]
+        self.assertEqual(len(review_history), 1)
+
+        plan.write_text("changed after independent review", encoding="utf-8")
+        readonly_store = StateStore(self.root / "state.sqlite3", read_only=True)
+        readonly_controller = ThirdusController(
+            readonly_store, FakeRuntime(), FakeRegistry(capability), event_rules=[]
+        )
+        summary = await readonly_controller.list_objectives()
+        summary_objective = next(item for item in summary if item["id"] == objective.id)
+        self.assertEqual(summary_objective["acceptance_status"], "pending_review")
+        self.assertIn("current artifact", summary_objective["acceptance_stale_reason"])
+        detailed = await readonly_controller.get_objective(objective.id)
+        self.assertEqual(detailed["acceptance_status"], "pending_review")
+        self.assertIn("current artifact", detailed["acceptance_stale_reason"])
+        self.assertEqual(self.store.get_objective(objective.id).acceptance_status, "accepted")
+        stale_objective = await controller.get_objective(objective.id)
+        self.assertEqual(stale_objective["acceptance_status"], "pending_review")
+        self.assertTrue(any(event.method == "objective.acceptance_invalidated"
+                            for event in self.store.list_events(accepted_review["execution_id"])))
+
+        followup = await controller.continue_objective(
+            objective.id, capability_id="strategerium", kind="correction",
+            assignment="Apply only any requested correction under the unchanged contract.",
+        )
+        await controller.wait_for_local_tasks()
+        objective_after_followup = self.store.get_objective(objective.id)
+        self.assertEqual(objective_after_followup.original_request, original)
+        self.assertEqual(objective_after_followup.acceptance_status, "pending_review")
+        self.assertEqual(objective_after_followup.execution_ids[-1], followup["execution_id"])
+        self.assertEqual(len([event for event in self.store.list_events(accepted_review["execution_id"])
+                              if event.method == "objective.review_recorded"]), 1)
+        with self.assertRaisesRegex(ValueError, "stale"):
+            await controller.record_review(
+                objective.id, accepted_review["execution_id"],
+                reviewer_thread_id=f"review-child-{accepted_thread_id}", outcome="accepted",
+                rationale="Must reject an old review after correction work.",
+            )
+
+        # Preserve the previous hash row and register a corrected current version.
+        plan.write_text("corrected plan content", encoding="utf-8")
+        corrected_sha256 = hashlib.sha256(plan.read_bytes()).hexdigest()
+        corrected_artifact_id = controller.register_artifact(
+            followup["execution_id"], str(plan), expected_sha256=corrected_sha256
+        )
+        self.assertGreaterEqual(len(self.store.list_artifacts(first.id)), 1)
+        self.assertEqual(self.store.get_artifact(corrected_artifact_id)["sha256"], corrected_sha256)
+
+        # A fresh review accepts the current version while retaining every prior hash.
+        final_review = await controller.continue_objective(
+            objective.id, capability_id="strategerium", kind="review",
+            assignment="Run a final independent review against the same contract.",
+        )
+        await controller.wait_for_local_tasks()
+        final_acceptance = await controller.record_review(
+            objective.id, final_review["execution_id"],
+            reviewer_thread_id=f"review-child-{self.store.get_execution(final_review['execution_id']).thread_id}",
+            outcome="accepted", rationale="All criteria are explicitly proven.",
+        )
+        self.assertEqual(final_acceptance["acceptance_status"], "accepted")
+        accepted_payload = next(
+            event.payload for event in self.store.list_events(final_review["execution_id"])
+            if event.method == "objective.review_recorded"
+        )
+        self.assertEqual([row["id"] for row in accepted_payload["artifacts"]], [corrected_artifact_id])
+        self.assertIn("artifact_history_sha256", accepted_payload)
+        with self.store._connect() as db:
+            db.execute("UPDATE executions SET result='changed after review', workspace='C:\\tampered', "
+                       "capability_id='altered' WHERE id=?",
+                       (final_review["execution_id"],))
+        stale_execution = await controller.get_objective(objective.id)
+        self.assertEqual(stale_execution["acceptance_status"], "pending_review")
+        self.assertTrue(any(
+            "Execution state changed" in event.payload.get("reason", "")
+            for event in self.store.list_events(final_review["execution_id"])
+            if event.method == "objective.acceptance_invalidated"
+        ))
+        await controller.stop()
+
+    async def test_review_rejects_unrelated_or_incomplete_reviewer_thread(self) -> None:
+        objective, execution = self.store.create_objective_with_execution(
+            "contract", ["AC1: Verify the deliverable"], str(self.workspace), None
+        )
+        self.store.set_execution_status(execution.id, ExecutionStatus.COMPLETED, result="done")
+        controller = ThirdusController(
+            self.store, FakeRuntime(), FakeRegistry(Capability("x", "p", "d")), event_rules=[]
+        )
+        controller.require_review(objective.id)
+        with self.assertRaisesRegex(ValueError, "review execution"):
+            await controller.record_review(
+                objective.id, execution.id, reviewer_thread_id="unrelated", outcome="accepted",
+                rationale="not verified",
+            )
+
+    async def test_structured_review_verdict_rejects_ambiguity_and_records_blocked(self) -> None:
+        objective, _ = self.store.create_objective_with_execution(
+            "contract", ["Verify the deliverable"], str(self.workspace), None
+        )
+        accepted = (
+            "Criterion Results:\n- R1: PASS\nIntent Fidelity: PASS\n"
+            "Intent Fidelity: CONTRACT DEFECT\nTerminal Judgment: COMPLETE"
+        )
+        with self.assertRaisesRegex(ValueError, "exactly one"):
+            ThirdusController._validate_review_verdict(objective, accepted, "accepted")
+        duplicate_criterion = (
+            "Criterion Results:\n- R1: PASS\n- R1: PASS\n"
+            "Intent Fidelity: PASS\nTerminal Judgment: COMPLETE"
+        )
+        with self.assertRaisesRegex(ValueError, "multiple dispositions"):
+            ThirdusController._validate_review_verdict(objective, duplicate_criterion, "accepted")
+        trailing_criterion = (
+            "Criterion Results:\n- R1: PASS (actually NOT PROVEN)\n"
+            "Intent Fidelity: PASS\nTerminal Judgment: COMPLETE"
+        )
+        with self.assertRaisesRegex(ValueError, "omitted structured dispositions"):
+            ThirdusController._validate_review_verdict(objective, trailing_criterion, "accepted")
+        trailing_intent = (
+            "Criterion Results:\n- R1: PASS\n"
+            "Intent Fidelity: PASS; CONTRACT DEFECT\nTerminal Judgment: COMPLETE"
+        )
+        with self.assertRaisesRegex(ValueError, "exactly one"):
+            ThirdusController._validate_review_verdict(objective, trailing_intent, "accepted")
+        trailing_judgment = (
+            "Criterion Results:\n- R1: PASS\n"
+            "Intent Fidelity: PASS\nTerminal Judgment: COMPLETE — blocked"
+        )
+        with self.assertRaisesRegex(ValueError, "exactly one"):
+            ThirdusController._validate_review_verdict(objective, trailing_judgment, "accepted")
+        blocked = (
+            "Criterion Results:\n- R1: NOT PROVEN\n"
+            "Intent Fidelity: PASS\nTerminal Judgment: BLOCKED"
+        )
+        result = ThirdusController._validate_review_verdict(objective, blocked, "blocked")
+        self.assertEqual(result["criteria"], {"R1": "NOT PROVEN"})
+
+    async def test_workspace_baseline_is_not_reset_when_reconciled_again(self) -> None:
+        objective, execution = self.store.create_objective_with_execution(
+            "request", [], str(self.workspace), None
+        )
+        controller = ThirdusController(
+            self.store, FakeRuntime(), FakeRegistry(Capability("x", "p", "d")), event_rules=[]
+        )
+        initial = self.workspace / "initial.md"
+        initial.write_text("before", encoding="utf-8")
+        controller._capture_workspace_baseline(execution.id)
+        baseline_before = next(event for event in self.store.list_events(execution.id)
+                               if event.method == "execution.workspace_baseline")
+        late = self.workspace / "late.md"
+        late.write_text("after baseline", encoding="utf-8")
+        controller._capture_workspace_baseline(execution.id)
+        baseline_after = next(event for event in self.store.list_events(execution.id)
+                              if event.method == "execution.workspace_baseline")
+        self.assertEqual(baseline_before.id, baseline_after.id)
+        self.assertNotIn("late.md", baseline_after.payload["entries"])
+        controller._reconcile_workspace_artifacts(execution.id, "turn-resume")
+        self.assertTrue(any(Path(row["path"]).name == "late.md"
+                            for row in self.store.list_artifacts(execution.id)))
+        self.assertEqual(objective.id, self.store.get_execution(execution.id).objective_id)
+
+    async def test_reconciling_same_turn_again_keeps_both_coverage_events(self) -> None:
+        objective, execution = self.store.create_objective_with_execution(
+            "request", [], str(self.workspace), None
+        )
+        controller = ThirdusController(
+            self.store, FakeRuntime(), FakeRegistry(Capability("x", "p", "d")), event_rules=[]
+        )
+        controller._capture_workspace_baseline(execution.id)
+        deliverable = self.workspace / "deliverable.md"
+        deliverable.write_text("persisted", encoding="utf-8")
+
+        controller._reconcile_workspace_artifacts(execution.id, "same-turn")
+        first_events = [event for event in self.store.list_events(execution.id)
+                        if event.method == "execution.workspace_reconciled"]
+        self.assertEqual(first_events[-1].payload["registered"][0]["path"], str(deliverable))
+        controller._reconcile_workspace_artifacts(execution.id, "same-turn")
+
+        events = [event for event in self.store.list_events(execution.id)
+                  if event.method == "execution.workspace_reconciled"]
+        self.assertGreaterEqual(len(events), 2)
+        self.assertEqual(events[-1].payload["registered"], [])
+        self.assertEqual(len(self.store.list_artifacts(execution.id)), 1)
+        self.assertEqual(objective.id, self.store.get_execution(execution.id).objective_id)
+
+    async def test_workspace_scan_limit_reports_partial_coverage(self) -> None:
+        (self.workspace / "a.md").write_text("a", encoding="utf-8")
+        (self.workspace / "b.md").write_text("b", encoding="utf-8")
+        controller = ThirdusController(
+            self.store, FakeRuntime(), FakeRegistry(Capability("x", "p", "d")), event_rules=[]
+        )
+        controller._WORKSPACE_MAX_FILES = 1
+        _entries, coverage = controller._scan_workspace(self.workspace)
+        self.assertEqual(coverage["status"], "partial")
+        self.assertTrue(any("file limit" in warning for warning in coverage["warnings"]))
+
+    async def test_workspace_directory_and_directory_entry_limits_report_partial(self) -> None:
+        (self.workspace / "a").mkdir()
+        (self.workspace / "b").mkdir()
+        controller = ThirdusController(
+            self.store, FakeRuntime(), FakeRegistry(Capability("x", "p", "d")), event_rules=[]
+        )
+        controller._WORKSPACE_MAX_DIRECTORIES = 1
+        _entries, coverage = controller._scan_workspace(self.workspace)
+        self.assertEqual(coverage["status"], "partial")
+        self.assertTrue(any("directory limit" in warning for warning in coverage["warnings"]))
+
+        controller._WORKSPACE_MAX_DIRECTORIES = 10
+        controller._WORKSPACE_MAX_ENTRIES_PER_DIR = 1
+        (self.workspace / "first.txt").write_text("1", encoding="utf-8")
+        (self.workspace / "second.txt").write_text("2", encoding="utf-8")
+        _entries, coverage = controller._scan_workspace(self.workspace)
+        self.assertEqual(coverage["status"], "partial")
+        self.assertTrue(any("entry limit" in warning for warning in coverage["warnings"]))
+
+    async def test_recovery_boundary_registers_workspace_changes(self) -> None:
+        class Runtime(FakeRuntime):
+            async def start(self) -> dict[str, object]:
+                return {"auth_mode": "chatgpt"}
+
+            async def close(self) -> None:
+                pass
+
+            async def inspect_thread(self, thread_id: str) -> dict[str, object]:
+                return {
+                    "status": "idle", "turns": [{"id": "recovered-turn", "status": "completed"}],
+                    "events": [], "coverage": {
+                        "turn_history": "complete", "child_thread_enumeration": "complete",
+                        "recovered_threads": [thread_id], "warnings": [],
+                    },
+                }
+
+        objective, execution = self.store.create_objective_with_execution(
+            "request", [], str(self.workspace), None
+        )
+        baseline_file = self.workspace / "before.md"
+        baseline_file.write_text("before", encoding="utf-8")
+        controller = ThirdusController(
+            self.store, Runtime(), FakeRegistry(Capability("x", "p", "d")), event_rules=[]
+        )
+        controller._capture_workspace_baseline(execution.id)
+        self.store.set_execution_runtime(execution.id, "recovered-thread", "old-turn")
+        self.store.set_execution_status(execution.id, ExecutionStatus.RECOVERABLE)
+        late_file = self.workspace / "recovered-output.md"
+        late_file.write_text("written before recovery", encoding="utf-8")
+
+        await controller.start()
+
+        self.assertEqual(self.store.get_execution(execution.id).status, ExecutionStatus.COMPLETED)
+        self.assertTrue(any(Path(row["path"]).name == "recovered-output.md"
+                            for row in self.store.list_artifacts(execution.id)))
+        await controller.stop()
+
+    async def test_artifact_registration_rejects_symlink_escape(self) -> None:
+        objective, execution = self.store.create_objective_with_execution(
+            "request", [], str(self.workspace), None
+        )
+        outside = self.root / "private.txt"
+        outside.write_text("outside workspace", encoding="utf-8")
+        link = self.workspace / "outside-link.txt"
+        link.write_text("placeholder", encoding="utf-8")
+        controller = ThirdusController(
+            self.store, FakeRuntime(), FakeRegistry(Capability("x", "p", "d")), event_rules=[]
+        )
+        from unittest.mock import patch
+
+        with patch.object(ThirdusController, "_is_reparse_point", side_effect=lambda path: path == link):
+            with self.assertRaisesRegex(ValueError, "symlink or junction"):
+                controller.register_artifact(
+                    execution.id, str(link), expected_sha256=hashlib.sha256(link.read_bytes()).hexdigest()
+                )
+        with patch.object(
+            ThirdusController, "_is_reparse_point", side_effect=lambda path: path == self.workspace
+        ):
+            with self.assertRaisesRegex(ValueError, "Workspace root is a symlink or junction"):
+                controller._resolve_workspace_root(self.workspace)
+        with self.assertRaises(ValueError):
+            controller.register_artifact(
+                execution.id, str(outside), expected_sha256=hashlib.sha256(outside.read_bytes()).hexdigest()
+            )
+        self.assertEqual(self.store.list_artifacts(execution.id), [])
+
+    async def test_managed_evidence_writer_uses_exclusive_temp_file_not_fixed_temp_path(self) -> None:
+        destination = self.workspace / "bundle.json"
+        fixed_temporary = destination.with_suffix(destination.suffix + ".tmp")
+        fixed_temporary.write_text("do not touch", encoding="utf-8")
+        from unittest.mock import patch
+
+        with patch.object(
+            ThirdusController, "_is_reparse_point", side_effect=lambda path: path == fixed_temporary
+        ):
+            digest = ThirdusController._write_managed_json(
+                destination, {"evidence": "inside workspace"}, self.workspace
+            )
+        self.assertEqual(fixed_temporary.read_text(encoding="utf-8"), "do not touch")
+        self.assertEqual(hashlib.sha256(destination.read_bytes()).hexdigest(), digest)
+
+    async def test_windows_workspace_root_junction_cannot_redirect_followup(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows junction behavior is platform-specific")
+        target = self.root / "junction-target"
+        target.mkdir()
+        junction = self.root / "objective-workspace"
+        created = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+             f"New-Item -ItemType Junction -Path '{junction}' -Target '{target}' | Out-Null"],
+            capture_output=True, text=True, check=False,
+        )
+        if created.returncode:
+            self.skipTest(f"Could not create an unelevated Windows junction: {created.stderr.strip()}")
+        try:
+            objective, execution = self.store.create_objective_with_execution(
+                "request", [], str(self.workspace), None
+            )
+            self.store.set_execution_status(execution.id, ExecutionStatus.COMPLETED, result="done")
+            with self.store._connect() as db:
+                db.execute("UPDATE objectives SET workspace=? WHERE id=?", (str(junction), objective.id))
+            with self.assertRaisesRegex(ValueError, "workspace root is a symlink or junction"):
+                self.store.create_followup_execution(
+                    objective.id, str(junction), "strategerium", kind="review"
+                )
+        finally:
+            junction.rmdir()
+
+    async def test_windows_workspace_junction_inserted_before_sdk_launch_is_rejected(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows junction behavior is platform-specific")
+
+        class TrackingRuntime(GatedRuntime):
+            def __init__(self) -> None:
+                super().__init__()
+                self.thread_cwds: list[Path] = []
+
+            async def create_thread(self, cwd: Path) -> RuntimeThread:
+                self.thread_cwds.append(cwd)
+                return await super().create_thread(cwd)
+
+        target = self.root / "late-junction-target"
+        target.mkdir()
+        _objective, execution = self.store.create_objective_with_execution(
+            "queued before junction", ["AC1: stay inside workspace"], str(self.workspace), None
+        )
+        self.workspace.rmdir()
+        created = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+             f"New-Item -ItemType Junction -Path '{self.workspace}' -Target '{target}' | Out-Null"],
+            capture_output=True, text=True, check=False,
+        )
+        if created.returncode:
+            self.workspace.mkdir()
+            self.skipTest(f"Could not create an unelevated Windows junction: {created.stderr.strip()}")
+        try:
+            runtime = TrackingRuntime()
+            controller = ThirdusController(
+                self.store, runtime, FakeRegistry(Capability("x", "p", "d")), event_rules=[]
+            )
+
+            await controller._execute(execution.id, "must not run", None)
+            self.assertEqual(runtime.thread_cwds, [])
+            self.assertEqual(self.store.get_execution(execution.id).status, ExecutionStatus.FAILED)
+            with self.assertRaisesRegex(ValueError, "symlink or junction"):
+                await CodexRuntime().create_thread(self.workspace)
+            with self.assertRaisesRegex(ValueError, "symlink or junction"):
+                await CodexRuntime().resume_thread("unstarted-thread", self.workspace, "must not run")
+            await controller.stop()
+        finally:
+            self.workspace.rmdir()
+
+    async def test_stale_review_snapshot_and_failed_event_write_leave_acceptance_unchanged(self) -> None:
+        from imperium_thirdus.controller import _execution_review_snapshot, _safe_json
+
+        objective, first = self.store.create_objective_with_execution(
+            "original", ["AC1"], str(self.workspace), None
+        )
+        self.store.set_execution_status(first.id, ExecutionStatus.COMPLETED, result="ready")
+        self.store.require_review(objective.id)
+        reviewer = self.store.create_followup_execution(
+            objective.id, str(self.workspace), "strategerium", kind="review"
+        )
+        self.store.set_execution_status(reviewer.id, ExecutionStatus.COMPLETED, result="review ready")
+        old_ids = [first.id, reviewer.id]
+        contract_hash = hashlib.sha256(_safe_json({
+            "original_request": objective.original_request,
+            "requirements": objective.requirements,
+            "workspace": objective.workspace,
+        }).encode("utf-8")).hexdigest()
+        reviewed_execution = self.store.get_execution(first.id)
+        controller = ThirdusController(
+            self.store, FakeRuntime(), FakeRegistry(Capability("strategerium", "test", "test")),
+            event_rules=[],
+        )
+        review_snapshot = controller._review_objective_snapshot(objective, [reviewed_execution])
+        old_state = _execution_review_snapshot([
+            self.store.get_execution(first.id), self.store.get_execution(reviewer.id)
+        ])
+        review_snapshot_sha256 = hashlib.sha256(_safe_json(review_snapshot).encode("utf-8")).hexdigest()
+        self.store.append_event({
+            "execution_id": reviewer.id,
+            "event_key": f"assignment-prepared:{reviewer.id}",
+            "method": "execution.assignment_prepared",
+            "source": "test_fixture",
+            "payload": {"followup_kind": "review", "capability_id": "strategerium",
+                        "review_snapshot_sha256": review_snapshot_sha256,
+                        "review_snapshot": review_snapshot},
+        })
+        review_payload = {
+            "contract_sha256": contract_hash,
+            "review_snapshot_sha256": review_snapshot_sha256,
+            "rationale": "old",
+        }
+        followup = self.store.create_followup_execution(
+            objective.id, str(self.workspace), "strategerium", kind="correction"
+        )
+        self.store.set_execution_status(followup.id, ExecutionStatus.COMPLETED, result="corrected")
+        with self.assertRaisesRegex(ValueError, "stale"):
+            self.store.record_objective_review(
+                objective.id, reviewer.id, "accepted", review_payload, old_ids, old_state,
+                review_snapshot["current_artifacts"], review_snapshot["artifact_history"],
+                review_snapshot,
+            )
+        self.assertEqual(self.store.get_objective(objective.id).acceptance_status, "pending_review")
+
+        with self.store._connect() as db:
+            db.execute("DELETE FROM executions WHERE id=?", (followup.id,))
+        current_ids = [first.id, reviewer.id]
+        current_state = _execution_review_snapshot([
+            self.store.get_execution(first.id), self.store.get_execution(reviewer.id)
+        ])
+        with self.store._connect() as db:
+            db.execute(
+                """CREATE TRIGGER reject_review_acceptance
+                   BEFORE UPDATE OF acceptance_status ON objectives
+                   WHEN NEW.acceptance_status='accepted'
+                   BEGIN SELECT RAISE(ABORT, 'simulated review state failure'); END"""
+            )
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "simulated review state failure"):
+            self.store.record_objective_review(
+                objective.id, reviewer.id, "accepted", review_payload, current_ids, current_state,
+                review_snapshot["current_artifacts"], review_snapshot["artifact_history"],
+                review_snapshot,
+            )
+        self.assertEqual(self.store.get_objective(objective.id).acceptance_status, "pending_review")
+        self.assertFalse(any(event.method == "objective.review_recorded"
+                             for event in self.store.list_events(reviewer.id)))
 
 
 class CliPackageTests(unittest.TestCase):
@@ -2124,6 +3504,12 @@ class CliPackageTests(unittest.TestCase):
             "status", "list-capabilities", "list-objectives", "get-objective", "commission",
             "authorize-investigation", "message-execution", "resolve-decision", "interrupt-execution",
             "resume-execution", "get-evidence", "get-control-request", "replay-dispatches", "purge-obsolete",
+            "require-review", "continue-objective", "record-review", "register-artifact", "get-artifact",
+        })
+        from imperium_thirdus.cli import _READ_ONLY_COMMANDS
+        self.assertEqual(_READ_ONLY_COMMANDS, {
+            "status", "list-objectives", "get-objective", "get-evidence",
+            "get-artifact", "get-control-request",
         })
 
     def test_status_controller_uses_read_only_state_store(self) -> None:
@@ -2146,6 +3532,34 @@ class CliPackageTests(unittest.TestCase):
                 asyncio.run(cli._run(args))
             self.assertTrue(options["read_only"])
             self.assertEqual(json.loads(output.getvalue())["auth"]["auth_mode"], "not_checked")
+
+    def test_child_process_retrieval_cli_reads_read_only_database(self) -> None:
+        """Read-only retrieval must not initialize or migrate the shared database."""
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "state.sqlite3"
+            store = StateStore(database)
+            objective = store.create_objective("sandbox retrieval", ["read it"], directory)
+            connection = sqlite3.connect(database)
+            try:
+                connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                connection.execute("PRAGMA journal_mode=DELETE")
+            finally:
+                connection.close()
+            before = hashlib.sha256(database.read_bytes()).hexdigest()
+            database.chmod(0o444)
+            try:
+                result = subprocess.run(
+                    [sys.executable, "-m", "imperium_thirdus.cli", "--data-dir", directory,
+                     "get-objective", objective.id],
+                    cwd=Path(__file__).resolve().parents[1],
+                    capture_output=True, text=True, timeout=15, check=False,
+                )
+            finally:
+                database.chmod(0o666)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            payload = json.loads(result.stdout)
+            self.assertEqual(payload["id"], objective.id)
+            self.assertEqual(hashlib.sha256(database.read_bytes()).hexdigest(), before)
 
     def test_install_documentation_and_skill_use_the_same_path_discovery(self) -> None:
         root = Path(__file__).resolve().parents[1]
@@ -2174,6 +3588,13 @@ class CliPackageTests(unittest.TestCase):
         self.assertNotRegex(skill, r"(?i)[A-Z]:\\Users\\")
         self.assertIn("Get-Command imperium-thirdus", skill)
         self.assertIn("mode=ro", (root / "src" / "imperium_thirdus" / "store.py").read_text(encoding="utf-8"))
+
+    def test_capture_registration_and_retrieval_share_one_artifact_size_cap(self) -> None:
+        self.assertEqual(
+            ThirdusController._WORKSPACE_MAX_FILE_BYTES,
+            ThirdusController._ARTIFACT_MAX_READ_BYTES,
+        )
+        self.assertEqual(ThirdusController._WORKSPACE_MAX_FILE_BYTES, 25 * 1024 * 1024)
 
     def test_status_reads_local_state_without_starting_nested_sdk_or_cli(self) -> None:
         class RuntimeThatMustNotStart:

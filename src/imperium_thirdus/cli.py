@@ -15,6 +15,12 @@ from .controller import ThirdusController
 from .store import StateStore
 
 
+_READ_ONLY_COMMANDS = frozenset({
+    "status", "list-objectives", "get-objective", "get-evidence",
+    "get-artifact", "get-control-request",
+})
+
+
 def default_data_dir() -> Path:
     base = os.environ.get("LOCALAPPDATA")
     return Path(base) / "ImperiumThirdus" if base else Path.home() / ".imperium-thirdus"
@@ -106,6 +112,40 @@ def build_parser() -> argparse.ArgumentParser:
 
     purge = commands.add_parser("purge-obsolete", help="Purge only safe, obsolete terminal objectives.")
     purge.add_argument("older_than_utc")
+
+    require_review = commands.add_parser(
+        "require-review", help="Require explicit acceptance review for an existing objective."
+    )
+    require_review.add_argument("objective_id")
+    require_review.add_argument("--reason", default="")
+
+    followup = commands.add_parser(
+        "continue-objective", help="Append a review, correction, or follow-up execution to an objective."
+    )
+    followup.add_argument("objective_id")
+    followup.add_argument("--capability-id", required=True)
+    followup.add_argument("--assignment", required=True)
+    followup.add_argument("--kind", choices=("review", "correction", "followup"), default="followup")
+
+    review = commands.add_parser(
+        "record-review", help="Record a completed native child review against the current objective snapshot."
+    )
+    review.add_argument("objective_id")
+    review.add_argument("--execution-id", required=True)
+    review.add_argument("--reviewer-thread-id", required=True)
+    review.add_argument("--outcome", choices=("accepted", "changes_requested", "blocked", "contract_defect"), required=True)
+    review.add_argument("--rationale", required=True)
+
+    register = commands.add_parser(
+        "register-artifact", help="Register a workspace artifact after validating its expected SHA-256."
+    )
+    register.add_argument("execution_id")
+    register.add_argument("path")
+    register.add_argument("--sha256", required=True)
+    register.add_argument("--kind", default="deliverable")
+
+    artifact = commands.add_parser("get-artifact", help="Retrieve a hash-verified workspace artifact.")
+    artifact.add_argument("artifact_id")
     return parser
 
 
@@ -187,7 +227,7 @@ async def _route_live_control_request(
 
 async def _run(args: argparse.Namespace) -> None:
     controller = _controller(
-        args.data_dir.expanduser().resolve(), read_only=args.command == "status"
+        args.data_dir.expanduser().resolve(), read_only=args.command in _READ_ONLY_COMMANDS
     )
     if args.command == "status":
         _print_json(await _status(controller))
@@ -209,6 +249,18 @@ async def _run(args: argparse.Namespace) -> None:
         return
     if args.command == "get-evidence":
         _print_json(await controller.get_evidence(args.execution_id, after_id=args.after_id, limit=args.limit))
+        return
+    if args.command == "get-artifact":
+        _print_json(await controller.get_artifact(args.artifact_id))
+        return
+    if args.command == "register-artifact":
+        artifact_id = controller.register_artifact(
+            args.execution_id, args.path, expected_sha256=args.sha256, kind=args.kind
+        )
+        _print_json({"artifact_id": artifact_id, "execution_id": args.execution_id})
+        return
+    if args.command == "require-review":
+        _print_json(controller.require_review(args.objective_id, reason=args.reason))
         return
     if args.command == "get-control-request":
         _print_json(controller.store.get_control_request(args.request_id))
@@ -236,6 +288,18 @@ async def _run(args: argparse.Namespace) -> None:
                 await task
             await controller.wait_for_local_tasks()
             _print_json({**receipt, "objective": await controller.get_objective(receipt["objective_id"])})
+        elif args.command == "continue-objective":
+            receipt = await controller.continue_objective(
+                args.objective_id, capability_id=args.capability_id, kind=args.kind,
+                assignment=args.assignment,
+            )
+            await controller.wait_for_local_tasks()
+            _print_json({**receipt, "objective": await controller.get_objective(args.objective_id)})
+        elif args.command == "record-review":
+            _print_json(await controller.record_review(
+                args.objective_id, args.execution_id, reviewer_thread_id=args.reviewer_thread_id,
+                outcome=args.outcome, rationale=args.rationale,
+            ))
         elif args.command == "authorize-investigation":
             _print_json(await controller.authorize_objective_investigation(args.objective_id))
         elif args.command == "message-execution":

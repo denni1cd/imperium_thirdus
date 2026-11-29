@@ -170,7 +170,10 @@ class CodexRuntime:
         return rows
 
     async def create_thread(self, cwd: Path) -> RuntimeThread:
-        root = Path(cwd).resolve()
+        lexical = Path(os.path.abspath(Path(cwd).expanduser()))
+        root = lexical.resolve(strict=True)
+        if os.path.normcase(str(root)) != os.path.normcase(str(lexical)):
+            raise ValueError(f"Refusing Codex thread creation through a symlink or junction: {lexical}")
         if not root.is_dir():
             raise NotADirectoryError(root)
         thread = await self._require_codex().thread_start(
@@ -225,6 +228,7 @@ class CodexRuntime:
         recovered_events: list[dict[str, Any]] = []
         warnings: list[str] = []
         root_turns: list[dict[str, Any]] = []
+        thread_turns: dict[str, list[dict[str, Any]]] = {}
         page_count = 0
         thread_ids = [thread_id]
         child_enumeration_complete = True
@@ -282,6 +286,15 @@ class CodexRuntime:
                     child_enumeration_complete = False
             if current_thread_id == thread_id:
                 root_turns = turns
+            thread_turns[current_thread_id] = [
+                {
+                    "id": turn.get("id"),
+                    "status": normalize_status(turn.get("status")),
+                    "started_at": turn.get("startedAt"),
+                    "completed_at": turn.get("completedAt"),
+                }
+                for turn in turns
+            ]
             for turn in turns:
                 turn_id = turn.get("id")
                 items = turn.get("items", [])
@@ -324,6 +337,11 @@ class CodexRuntime:
                             queue.append(child_id)
                     next_cursor = response.get("nextCursor")
                     if not next_cursor:
+                        if len(page) >= params["limit"]:
+                            child_enumeration_complete = False
+                            warnings.append(
+                                f"thread/list reached its page limit without a continuation cursor for {current_thread_id}"
+                            )
                         break
                     if next_cursor == cursor:
                         raise RuntimeError("thread/list repeated a cursor")
@@ -353,6 +371,7 @@ class CodexRuntime:
                 }
                 for turn in root_turns
             ],
+            "thread_turns": thread_turns,
             "events": recovered_events,
             "coverage": {
                 "recovered_threads": thread_ids,
@@ -386,7 +405,10 @@ class CodexRuntime:
         prompt: str,
         capability: Capability | None = None,
     ) -> RuntimeTurn:
-        root = Path(cwd).resolve()
+        lexical = Path(os.path.abspath(Path(cwd).expanduser()))
+        root = lexical.resolve(strict=True)
+        if os.path.normcase(str(root)) != os.path.normcase(str(lexical)):
+            raise ValueError(f"Refusing Codex thread resume through a symlink or junction: {lexical}")
         thread = await self._require_codex().thread_resume(
             thread_id,
             cwd=str(root),
@@ -394,6 +416,9 @@ class CodexRuntime:
             approval_mode=self.approval_mode,
             sandbox=self.sandbox,
         )
+        after_resume = lexical.resolve(strict=True)
+        if os.path.normcase(str(after_resume)) != os.path.normcase(str(root)):
+            raise ValueError("Authorized workspace changed while resuming the Codex thread")
         handle = await thread.turn(
             self._input(prompt, capability),
             approval_mode=self.approval_mode,

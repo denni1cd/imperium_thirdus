@@ -1,0 +1,108 @@
+{
+  "schema_version": 1,
+  "case_id": "INQ-THIRDUS-20261128-03",
+  "method": "Local OpenAI Codex Python SDK 0.172.0 via the repository's CodexRuntime adapter; no Thirdus objective was created.",
+  "authentication": {
+    "mode": "chatgpt",
+    "plan_type": "plus",
+    "api_key_environment_variables_present": false
+  },
+  "runtime": {
+    "model": "gpt-6-luna",
+    "multi_agent_version_from_bundled_catalog": "v2",
+    "model_supports_search_tool": true,
+    "sandbox": "workspace-write",
+    "approval_mode": "auto_review",
+    "codex_config_override": "features.prefer_mxc=true",
+    "app_server_config_read": {
+      "agents": null,
+      "web_search": null,
+      "features_prefer_mxc": true
+    },
+    "user_config": {
+      "agents_table_present": false,
+      "web_search_explicitly_set": false,
+      "multi_agent_legacy": true,
+      "multi_agent_v2_feature_flag": false
+    },
+    "limits": {
+      "agents_max_concurrent_threads_per_session": "unset; Codex selects its backend default",
+      "agents_max_depth": "unset; current selected multi-agent version is v2"
+    }
+  },
+  "probe": {
+    "root_thread_id": "01a2245f-cd42-7030-8b4c-65a981846f8d",
+    "root_turn_id": "01a2245f-cdb1-71a1-a65e-eb4306215170",
+    "root_turn_status": "completed",
+    "child_thread_id": "01a2245f-eaaf-7d03-9d6e-55ebd2ee589a",
+    "child_turn_id": "01a2245f-eab9-7973-beec-86c6ef38cb7a",
+    "thread_history_coverage": {
+      "turn_history": "complete",
+      "child_thread_enumeration": "complete",
+      "warnings": []
+    },
+    "root_native_subagent_events": [
+      {"type": "subAgentActivity", "id": "call_b628fcdf125b4ddeb4c79bac80501da2"},
+      {"type": "subAgentActivity", "id": "subagent-completed-01a2245f-eab9-7973-beec-86c6ef38cb7a"},
+      {"type": "collabAgentToolCall", "id": "call_9e5fdd01b09e4e76b7d45b2c9eb22007"}
+    ],
+    "child_shell_read": {
+      "command": "Get-Content -LiteralPath 'C:\\Users\\Zero\\AppData\\Local\\Temp\\thirdus-sdk-child-research-ftm58vg_\\facts.txt'",
+      "exit_code": 0,
+      "output": "SENTINEL=CHILD-RESEARCH-2026\n"
+    },
+    "child_live_web_research": [
+      {
+        "item_id": "exec-c79f7306-573f-4b8c-9ff0-db29196aa19d",
+        "action": "search",
+        "query": "site:developers.openai.com/codex/subagents Codex subagents",
+        "result_count": 12
+      },
+      {
+        "item_id": "exec-d48d4b3a-7bd4-401c-8420-612ef510c3d3",
+        "action": "openPage",
+        "url": "https://developers.openai.com/codex/subagents",
+        "returned_title": "Subagents | ChatGPT Learn",
+        "returned_url": "https://developers.openai.com/codex/subagents"
+      },
+      {
+        "item_id": "exec-30950e25-c48f-4337-ad4d-048996b1f70b",
+        "action": "findInPage",
+        "pattern": "Subagents",
+        "returned_page": "https://developers.openai.com/codex/subagents"
+      }
+    ],
+    "child_independent_result": "The child read the sentinel and returned the page title, canonical URL, redirected URL, and the supported fact that current Codex releases enable subagent workflows by default.",
+    "root_command": {
+      "command": "Get-Location",
+      "exit_code": 0,
+      "output": "C:\\Users\\Zero\\AppData\\Local\\Temp\\thirdus-sdk-child-research-ftm58vg_"
+    }
+  },
+  "interpretation": [
+    "Native child-agent delegation and the child's live web-search/open-page tools worked under the exact CodexRuntime adapter and subscription authentication used by Thirdus.",
+    "The experiment proves one-level child delegation. It does not establish a numeric concurrency default or a deeper nesting limit.",
+    "The actual completed Strategerium execution had no child thread. Its report that no separate Rules Lawyer capability was installed does not establish that native delegation was unavailable."
+  ],
+  "post_edit_runtime_reinspection": {
+    "method": "Direct read-only CodexRuntime.inspect_thread call against the completed SDK probe; no objective or turn was created.",
+    "authentication": {"mode": "chatgpt", "plan_type": "plus"},
+    "root_thread_id": "01a2245f-cd42-7030-8b4c-65a981846f8d",
+    "root_turn_id": "01a2245f-cdb1-71a1-a65e-eb4306215170",
+    "child_thread_id": "01a2245f-eaaf-7d03-9d6e-55ebd2ee589a",
+    "child_turn_id": "01a2245f-eab9-7973-beec-86c6ef38cb7a",
+    "coverage": {
+      "turn_history": "complete",
+      "child_thread_enumeration": "complete",
+      "turn_pages_read": 2,
+      "warnings": [],
+      "child_event_count": 10
+    },
+    "child_source_retrieval_items": [
+      {"type": "webSearch", "item_id": "exec-c79f7306-573f-4b8c-9ff0-db29196aa19d", "query": "site:developers.openai.com/codex/subagents Codex subagents"},
+      {"type": "webSearch", "item_id": "exec-d48d4b3a-7bd4-401c-8420-612ef510c3d3", "query": "https://developers.openai.com/codex/subagents"},
+      {"type": "webSearch", "item_id": "exec-30950e25-c48f-4337-ad4d-048996b1f70b", "query": "'Subagents'"}
+    ],
+    "finding": "Updated thread inspection returned the completed child turn and its actual persisted search, open-page, and find-in-page items."
+  }
+}
