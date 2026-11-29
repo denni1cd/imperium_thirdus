@@ -27,9 +27,10 @@ from .domain import (
     ExecutionStatus,
     Objective,
     ObjectiveStatus,
+    REVIEW_EVIDENCE_BUNDLE_KIND,
 )
 from .event_dispatch import EventDispatcher
-from .store import StateStore
+from .store import EventReadError, StateStore
 
 
 def _now() -> str:
@@ -80,9 +81,10 @@ class ThirdusController:
     _WORKSPACE_MAX_FILE_BYTES = 25 * 1024 * 1024
     _WORKSPACE_MAX_HASH_BYTES = 2 * 1024 * 1024 * 1024
     _ARTIFACT_MAX_READ_BYTES = 25 * 1024 * 1024
+    _REVIEW_EVIDENCE_MAX_BYTES = _ARTIFACT_MAX_READ_BYTES
     _WORKSPACE_IGNORED_DIRS = {
         ".git", ".venv", "__pycache__", ".pytest_cache", ".mypy_cache",
-        ".ruff_cache", "node_modules", ".tox", ".nox",
+        ".ruff_cache", "node_modules", ".tox", ".nox", ".imperium-thirdus",
     }
 
     def __init__(
@@ -332,6 +334,7 @@ class ThirdusController:
         dispatch_key: str | None = None,
     ) -> None:
         execution = self.store.get_execution(execution_id)
+        turn_attempted = False
         try:
             workspace = self._resolve_workspace_root(Path(execution.workspace))
             thread = await self.runtime.create_thread(workspace)
@@ -342,12 +345,16 @@ class ThirdusController:
                 execution.id, thread.id, None,
                 controller_session_id=self._session_id if self._session_registered else None,
             )
+            runtime_context = await self._execution_runtime_context(execution)
+            self._assert_effective_runtime_context_matches(execution, runtime_context)
             self._record_controller_event(execution.id, "execution.thread_started", {
                 "thread_id": thread.id,
                 "capability_id": capability.id if capability else None,
                 "workspace": execution.workspace,
+                "runtime_context": runtime_context,
             })
             self._capture_workspace_baseline(execution.id)
+            turn_attempted = True
             turn = await self.runtime.begin_turn(thread, prompt, capability)
             self.store.set_execution_turn(execution.id, turn.turn_id)
             self._record_controller_event(execution.id, "execution.turn_started", {
@@ -367,7 +374,10 @@ class ThirdusController:
                 "error_type": type(exc).__name__, "message": str(exc),
             })
             current = self.store.get_execution(execution.id)
-            status = ExecutionStatus.RECOVERABLE if current.thread_id else ExecutionStatus.FAILED
+            status = (
+                ExecutionStatus.RECOVERABLE
+                if turn_attempted or current.turn_id else ExecutionStatus.FAILED
+            )
             error = f"{type(exc).__name__}: {exc}"
             terminal = None
             if status == ExecutionStatus.FAILED:
@@ -884,39 +894,63 @@ class ThirdusController:
         )
         review_snapshot: dict[str, Any] | None = None
         review_snapshot_sha256 = None
-        if kind == "review" and capability:
-            prompt, review_snapshot, review_snapshot_sha256 = self._review_objective_prompt(
-                objective, capability, assignment, exclude_execution_id=execution.id
+        try:
+            runtime_context = await self._execution_runtime_context(execution)
+            if kind == "review" and capability:
+                prompt, review_snapshot, review_snapshot_sha256 = self._review_objective_prompt(
+                    objective, capability, assignment, review_execution_id=execution.id,
+                    exclude_execution_id=execution.id, runtime_context=runtime_context,
+                )
+            else:
+                prompt = self._objective_prompt(objective, None, capability, assignment)
+            assignment_payload = {
+                "assignment": assignment.strip(),
+                "assignment_sha256": hashlib.sha256(assignment.strip().encode("utf-8")).hexdigest(),
+                "capability_id": capability.id if capability else None,
+                "scope": "selected_capability_assignment",
+                "objective_request_sha256": hashlib.sha256(objective.original_request.encode("utf-8")).hexdigest(),
+                "followup_kind": kind,
+                "runtime_context": runtime_context,
+            }
+            if review_snapshot_sha256 is not None:
+                assignment_payload["review_snapshot_sha256"] = review_snapshot_sha256
+                assignment_payload["review_snapshot"] = review_snapshot
+                assignment_payload["review_evidence_package"] = review_snapshot["review_evidence_package"]
+            self._record_controller_event(execution.id, "execution.assignment_prepared", {
+                **assignment_payload,
+            })
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+            self._record_execution_status_with_event(
+                execution.id, ExecutionStatus.FAILED, {
+                    "execution_id": execution.id, "thread_id": None, "turn_id": None,
+                    "status": ExecutionStatus.FAILED.value, "error": error,
+                }, error=error, event_key=f"terminal:{execution.id}:no-turn", replace_result=True,
             )
-        else:
-            prompt = self._objective_prompt(objective, None, capability, assignment)
-        assignment_payload = {
-            "assignment": assignment.strip(),
-            "assignment_sha256": hashlib.sha256(assignment.strip().encode("utf-8")).hexdigest(),
-            "capability_id": capability.id if capability else None,
-            "scope": "selected_capability_assignment",
-            "objective_request_sha256": hashlib.sha256(objective.original_request.encode("utf-8")).hexdigest(),
-            "followup_kind": kind,
-        }
-        if review_snapshot_sha256 is not None:
-            assignment_payload["review_snapshot_sha256"] = review_snapshot_sha256
-            assignment_payload["review_snapshot"] = review_snapshot
-        self._record_controller_event(execution.id, "execution.assignment_prepared", {
-            **assignment_payload,
-        })
+            self._refresh_objective_status(objective.id)
+            raise
         self._spawn(execution.id, self._execute(execution.id, prompt, capability))
         return {"objective_id": objective.id, "execution_id": execution.id,
-                "kind": kind, "status": execution.status.value, "capability_id": capability.id}
+                "kind": kind, "status": execution.status.value, "capability_id": capability.id,
+                "review_evidence_package": review_snapshot.get("review_evidence_package")
+                if review_snapshot else None}
 
     def _review_objective_prompt(
         self, objective: Objective, capability: Capability, assignment: str,
-        *, exclude_execution_id: str | None = None,
+        *, review_execution_id: str, runtime_context: dict[str, Any],
+        exclude_execution_id: str | None = None,
     ) -> tuple[str, dict[str, Any], str]:
         executions = [
             execution for execution in self.store.list_executions(objective.id)
             if execution.id != exclude_execution_id
         ]
-        snapshot = self._review_objective_snapshot(objective, executions)
+        basis_snapshot = self._review_objective_snapshot(objective, executions)
+        basis_sha256 = hashlib.sha256(_safe_json(basis_snapshot).encode("utf-8")).hexdigest()
+        package_ref = self._prepare_review_evidence_package(
+            objective, executions, basis_snapshot, basis_sha256, review_execution_id,
+            runtime_context=runtime_context,
+        )
+        snapshot = {**basis_snapshot, "review_evidence_package": package_ref}
         persisted_snapshot = _safe_json(snapshot)
         snapshot_sha256 = hashlib.sha256(persisted_snapshot.encode("utf-8")).hexdigest()
         role_prompt = Path(capability.path).parent / "references" / "rules_lawyer.md"
@@ -934,39 +968,316 @@ class ThirdusController:
             "Persisted objective and execution snapshot (artifact list shows current registered bytes; history preserves prior versions):\n"
             f"{persisted_snapshot}\n"
             f"Review basis SHA-256: {snapshot_sha256}\n\n"
+            f"Direct review evidence package: `{package_ref['path']}`\n"
+            f"Expected package SHA-256: `{package_ref['sha256']}`\n"
+            f"Package pre-package basis SHA-256: `{package_ref['prepackage_basis_sha256']}`\n\n"
             "Review assignment:\n"
             f"{assignment.strip()}\n\n"
             "Role separation: create a separate native Codex child agent in this SDK thread for the Rules "
             "Lawyer. A separate installed skill ID is not required. Read the selected capability's Rules "
-            f"Lawyer role prompt at `{role_prompt}` and give that child the immutable contract above, the "
-            "actual deliverable, and the persisted execution/source evidence. The child must independently "
+            f"Lawyer role prompt at `{role_prompt}` and give that child the immutable contract above and the "
+            f"direct evidence package at `{package_ref['path']}` with expected SHA-256 "
+            f"`{package_ref['sha256']}`. The child must independently hash the package bytes before parsing "
+            "them, verify every included event payload hash and artifact byte hash, inspect the actual artifact "
+            "contents and relevant raw source events, and report the package digest and verification counts. "
+            "The child must independently "
             "report one disposition for every rubric ID above. Return a structured report with `Criterion "
             "Results` followed by one `- <ID>: PASS|FAIL|BLOCKED|NOT PROVEN` line for every listed ID; "
             "`Intent Fidelity: PASS|CONTRACT DEFECT`; and `Terminal Judgment: COMPLETE|REPAIR REQUIRED|BLOCKED|CONTRACT DEFECT`. "
             "The root must relay the child's exact result and evidence without substituting its own verdict or "
             "claiming COMPLETE.\n\n"
-            "Use the real workspace file and actual retrieved evidence. If available, only use Thirdus "
-            "read-only `get-objective`, `get-evidence`, and `get-artifact` commands for controller evidence; "
-            "never commission, continue, dispatch, or otherwise modify Thirdus from this worker thread. "
+            "Use the evidence package directly. Do not invoke Thirdus or its CLI from this review thread. "
+            "The package contains the exact contract, persisted execution/source events, provenance, and actual "
+            "current artifact bytes. Never commission, continue, dispatch, or otherwise modify Thirdus from "
+            "this worker thread. "
             "Search/open authoritative external sources when a criterion needs source verification; generated "
             "citations alone are not research evidence. If the child tool or evidence is unavailable, report "
             "that limitation and leave the criterion NOT PROVEN."
         )
         return prompt, snapshot, snapshot_sha256
 
+    def _prepare_review_evidence_package(
+        self,
+        objective: Objective,
+        executions: list[Execution],
+        basis_snapshot: dict[str, Any],
+        basis_sha256: str,
+        review_execution_id: str,
+        *,
+        runtime_context: dict[str, Any],
+    ) -> dict[str, Any]:
+        workspace = Path(objective.workspace)
+        full_artifact_history = basis_snapshot["artifact_history"]
+        expected_history = iter(full_artifact_history)
+        current_artifact_ids = {row["id"] for row in basis_snapshot["current_artifacts"]}
+        artifacts_by_id = {
+            artifact["id"]: artifact for artifact in full_artifact_history
+            if artifact["id"] in current_artifact_ids
+        }
+        for artifact in self._iter_review_artifact_history(executions):
+            try:
+                expected = next(expected_history)
+            except StopIteration as exc:
+                raise ValueError(
+                    "Persisted artifact history changed during review package preparation"
+                ) from exc
+            if artifact != expected:
+                raise ValueError("Persisted artifact history changed during review package preparation")
+        try:
+            next(expected_history)
+        except StopIteration:
+            pass
+        else:
+            raise ValueError("Persisted artifact history changed during review package preparation")
+        package = {
+            "schema": "imperium-thirdus-review-evidence-v1",
+            "prepared_at": _now(),
+            "prepared_by": "Thirdus controller from SHA-256-verified persisted state",
+            "review_execution_id": review_execution_id,
+            "runtime_context": runtime_context,
+            "objective": {
+                "id": objective.id,
+                "original_request": objective.original_request,
+                "requirements": list(objective.requirements),
+                "workspace": objective.workspace,
+                "contract_sha256": basis_snapshot["contract_sha256"],
+                "acceptance_criteria": basis_snapshot["acceptance_criteria"],
+            },
+            "review_basis_sha256": basis_sha256,
+            "review_basis": basis_snapshot,
+            "execution_count": len(executions),
+            "event_count": 0,
+            "event_manifest_sha256": "0" * 64,
+            "artifact_history": full_artifact_history,
+            "artifact_count": 0,
+            "coverage_receipts": [],
+            "coverage_limitations": [
+                "The package includes every evidence event currently persisted by Thirdus; upstream Codex history omitted or unavailable before persistence cannot be reconstructed.",
+                "Internal model reasoning and system-level traces that Codex does not expose are not evidence in this package.",
+            ],
+            "executions": [],
+            "artifacts": [],
+        }
+
+        limit = self._REVIEW_EVIDENCE_MAX_BYTES
+        estimated_bytes = len(_safe_json(package).encode("utf-8")) + 512
+
+        def reserve_package_bytes(additional: int) -> None:
+            nonlocal estimated_bytes
+            estimated_bytes += additional
+            if estimated_bytes > limit:
+                raise ValueError(
+                    f"Review evidence package would exceed the no-truncation limit of {limit} bytes"
+                )
+
+        manifest_hash = hashlib.sha256()
+        manifest_hash.update(b"[")
+        execution_rows: list[dict[str, Any]] = package["executions"]
+        coverage_receipts: list[dict[str, Any]] = package["coverage_receipts"]
+        event_count = 0
+        for execution in executions:
+            execution_row = {"execution": asdict(execution), "events": []}
+            reserve_package_bytes(len(_safe_json(execution_row).encode("utf-8")) + 1)
+            # The store yields one event at a time and reevaluates the remaining
+            # payload budget before decoding each persisted JSON payload. The raw
+            # JSON is embedded as a string in the package, so reserve a conservative
+            # twofold escaping allowance and fixed event metadata before fetching it.
+            for event in self.store.iter_events(
+                execution.id,
+                max_payload_field_bytes=lambda: max(0, (limit - estimated_bytes - 1024) // 2),
+            ):
+                payload_json = _safe_json(event.payload)
+                payload_sha256 = hashlib.sha256(payload_json.encode("utf-8")).hexdigest()
+                if payload_sha256 != event.payload_sha256:
+                    raise ValueError(f"Persisted event {event.id} failed package payload verification")
+                packaged = {
+                    "event_id": event.id,
+                    "execution_id": event.execution_id,
+                    "thread_id": event.thread_id,
+                    "turn_id": event.turn_id,
+                    "sequence": event.sequence,
+                    "method": event.method,
+                    "source": event.source,
+                    "observed_at": event.observed_at,
+                    "payload_json": payload_json,
+                    "payload_sha256": payload_sha256,
+                }
+                reserve_package_bytes(len(_safe_json(packaged).encode("utf-8")) + 1)
+                execution_row["events"].append(packaged)
+                manifest_row = {
+                    "id": event.id,
+                    "execution_id": event.execution_id,
+                    "thread_id": event.thread_id,
+                    "turn_id": event.turn_id,
+                    "sequence": event.sequence,
+                    "method": event.method,
+                    "source": event.source,
+                    "observed_at": event.observed_at,
+                    "payload_sha256": payload_sha256,
+                }
+                if event_count:
+                    manifest_hash.update(b",")
+                manifest_hash.update(_safe_json(manifest_row).encode("utf-8"))
+                event_count += 1
+                if event.method in {"execution.child_history_coverage", "execution.recovery_reconciled"}:
+                    coverage_receipt = {
+                        "event_id": event.id, "execution_id": event.execution_id,
+                        "method": event.method, "payload": event.payload,
+                    }
+                    reserve_package_bytes(len(_safe_json(coverage_receipt).encode("utf-8")) + 1)
+                    coverage_receipts.append(coverage_receipt)
+            execution_rows.append(execution_row)
+        manifest_hash.update(b"]")
+        packaged_event_history = {
+            "event_count": event_count,
+            "sha256": manifest_hash.hexdigest(),
+        }
+        if packaged_event_history != basis_snapshot["evidence_event_history"]:
+            raise ValueError("Persisted execution evidence changed during review package preparation")
+
+        for current in basis_snapshot["current_artifacts"]:
+            artifact = artifacts_by_id.get(current["id"])
+            if artifact is None:
+                raise ValueError(f"Current artifact {current['id']} disappeared during review package preparation")
+            path = self._resolve_workspace_file(workspace, Path(artifact["path"]))
+            byte_count = path.stat().st_size
+            if byte_count > self._ARTIFACT_MAX_READ_BYTES:
+                raise ValueError(f"Current artifact {artifact['id']} exceeds the artifact read limit")
+            artifact_row = {
+                "artifact_id": artifact["id"],
+                "execution_id": artifact["execution_id"],
+                "path": artifact["path"],
+                "kind": artifact["kind"],
+                "source": artifact["source"],
+                "sha256": artifact["sha256"],
+                "byte_count": byte_count,
+                "content_encoding": "base64",
+                "content_base64": "",
+            }
+            base64_bytes = ((byte_count + 2) // 3) * 4
+            reserve_package_bytes(
+                len(_safe_json(artifact_row).encode("utf-8")) + base64_bytes + 1
+            )
+            content = self._read_stable_file(
+                path, workspace=workspace, max_bytes=self._ARTIFACT_MAX_READ_BYTES
+            )
+            digest = hashlib.sha256(content).hexdigest()
+            if digest != artifact["sha256"] or digest != current["sha256"]:
+                raise ValueError(f"Current artifact {artifact['id']} changed during review package preparation")
+            artifact_row["byte_count"] = len(content)
+            artifact_row["content_base64"] = base64.b64encode(content).decode("ascii")
+            package["artifacts"].append(artifact_row)
+
+        package["event_count"] = event_count
+        package["event_manifest_sha256"] = packaged_event_history["sha256"]
+        package["artifact_count"] = len(package["artifacts"])
+        serialized = _safe_json(package).encode("utf-8")
+        if len(serialized) > limit:
+            raise ValueError(
+                f"Review evidence package is {len(serialized)} bytes; the no-truncation limit is {limit} bytes"
+            )
+        evidence_dir = self._managed_evidence_dir(workspace, objective.id, review_execution_id)
+        evidence_dir.mkdir(parents=True, exist_ok=True)
+        package_path = evidence_dir / f"review-evidence-{review_execution_id}.json"
+        package_sha256 = self._write_managed_json(
+            package_path, package, workspace, encoded_payload=serialized
+        )
+        written = self._read_stable_file(
+            package_path, workspace=workspace, max_bytes=self._REVIEW_EVIDENCE_MAX_BYTES
+        )
+        if len(written) != len(serialized) or hashlib.sha256(written).hexdigest() != package_sha256:
+            raise OSError("Review evidence package changed after atomic write")
+        try:
+            artifact_id = self.store.add_artifact(
+                review_execution_id, str(package_path), REVIEW_EVIDENCE_BUNDLE_KIND,
+                "thirdus_review_evidence", package_sha256, managed=True,
+            )
+        except Exception:
+            if package_path.exists() and hashlib.sha256(package_path.read_bytes()).hexdigest() == package_sha256:
+                package_path.unlink()
+            raise
+        return {
+            "schema": package["schema"],
+            "path": str(package_path),
+            "sha256": package_sha256,
+            "artifact_id": artifact_id,
+            "prepackage_basis_sha256": basis_sha256,
+            "execution_count": len(execution_rows),
+            "event_count": event_count,
+            "artifact_count": len(package["artifacts"]),
+            "byte_count": len(serialized),
+        }
+
+    def _verify_review_evidence_package(
+        self, objective: Objective, review_execution_id: str, reference: Any
+    ) -> dict[str, Any]:
+        if not isinstance(reference, dict):
+            raise TypeError("Review assignment has no durable evidence-package reference")
+        digest = reference.get("sha256")
+        basis_digest = reference.get("prepackage_basis_sha256")
+        if (not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                or not isinstance(basis_digest, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", basis_digest)):
+            raise ValueError("Review evidence package reference has an invalid SHA-256 digest")
+        expected_dir = self._managed_evidence_dir(
+            Path(objective.workspace), objective.id, review_execution_id
+        )
+        expected_path = expected_dir / f"review-evidence-{review_execution_id}.json"
+        package_path = self._resolve_workspace_file(Path(objective.workspace), Path(str(reference.get("path", ""))))
+        if os.path.normcase(str(package_path)) != os.path.normcase(str(expected_path)):
+            raise ValueError("Review evidence package path is outside its managed objective evidence directory")
+        try:
+            artifact = self.store.get_artifact(str(reference.get("artifact_id", "")))
+        except KeyError as exc:
+            raise ValueError("Review evidence package is not registered with Thirdus") from exc
+        if (artifact.get("execution_id") != review_execution_id
+                or artifact.get("kind") != REVIEW_EVIDENCE_BUNDLE_KIND
+                or artifact.get("source") != "thirdus_review_evidence"
+                or artifact.get("path") != str(package_path)
+                or artifact.get("sha256") != digest
+                or not artifact.get("managed")):
+            raise ValueError("Review evidence package registration does not match its assignment receipt")
+        content = self._read_stable_file(
+            package_path, workspace=Path(objective.workspace), max_bytes=self._REVIEW_EVIDENCE_MAX_BYTES
+        )
+        actual = hashlib.sha256(content).hexdigest()
+        if actual != digest:
+            raise ValueError("Review evidence package SHA-256 changed after it was assigned")
+        try:
+            package = json.loads(content.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError("Review evidence package is not valid UTF-8 JSON") from exc
+        if (package.get("schema") != "imperium-thirdus-review-evidence-v1"
+                or package.get("review_execution_id") != review_execution_id
+                or package.get("review_basis_sha256") != basis_digest
+                or package.get("objective", {}).get("id") != objective.id
+                or package.get("event_count") != reference.get("event_count")
+                or package.get("artifact_count") != reference.get("artifact_count")
+                or len(content) != reference.get("byte_count")):
+            raise ValueError("Review evidence package manifest does not match its durable assignment receipt")
+        return dict(reference)
+
     def _review_objective_snapshot(
         self, objective: Objective, executions: list[Execution]
     ) -> dict[str, Any]:
-        execution_rows = [
-            {"id": execution.id, "kind": execution.kind, "status": execution.status.value,
-             "parent_execution_id": execution.parent_execution_id,
-             "capability_id": execution.capability_id, "workspace": execution.workspace,
-             "thread_id": execution.thread_id, "turn_id": execution.turn_id,
-             "controller_session_id": execution.controller_session_id,
-             "started_at": execution.started_at, "completed_at": execution.completed_at,
-             "result": execution.result, "error": execution.error}
-            for execution in executions
-        ]
+        execution_rows = []
+        execution_bytes = 2
+        for execution in executions:
+            row = {
+                "id": execution.id, "kind": execution.kind, "status": execution.status.value,
+                "parent_execution_id": execution.parent_execution_id,
+                "capability_id": execution.capability_id, "workspace": execution.workspace,
+                "thread_id": execution.thread_id, "turn_id": execution.turn_id,
+                "controller_session_id": execution.controller_session_id,
+                "started_at": execution.started_at, "completed_at": execution.completed_at,
+                "result": execution.result, "error": execution.error,
+            }
+            execution_bytes += len(_safe_json(row).encode("utf-8")) + 1
+            if execution_bytes > self._REVIEW_EVIDENCE_MAX_BYTES:
+                raise ValueError(
+                    "Review execution history exceeds the no-truncation evidence package limit"
+                )
+            execution_rows.append(row)
         artifact_rows, artifact_verification, artifact_history = self._review_artifact_snapshot(
             objective, executions, outcome="changes_requested"
         )
@@ -991,32 +1302,33 @@ class ThirdusController:
         self, executions: list[Execution], *, exclude_event_ids: set[int] | None = None
     ) -> dict[str, Any]:
         excluded = exclude_event_ids or set()
-        rows: list[dict[str, Any]] = []
+        digest = hashlib.sha256()
+        digest.update(b"[")
+        event_count = 0
         for execution in executions:
-            after_id = 0
-            while True:
-                page = self.store.list_events(execution.id, after_id=after_id, limit=1000)
-                for event in page:
-                    if event.id in excluded:
-                        continue
-                    rows.append({
-                        "id": event.id,
-                        "execution_id": event.execution_id,
-                        "thread_id": event.thread_id,
-                        "turn_id": event.turn_id,
-                        "sequence": event.sequence,
-                        "method": event.method,
-                        "source": event.source,
-                        "observed_at": event.observed_at,
-                        "payload_sha256": event.payload_sha256,
-                    })
-                if len(page) < 1000:
-                    break
-                after_id = page[-1].id
+            for row in self.store.iter_event_manifest(
+                execution.id, max_payload_bytes=self._REVIEW_EVIDENCE_MAX_BYTES
+            ):
+                if row["id"] in excluded:
+                    continue
+                if event_count:
+                    digest.update(b",")
+                digest.update(_safe_json(row).encode("utf-8"))
+                event_count += 1
+        digest.update(b"]")
         return {
-            "event_count": len(rows),
-            "sha256": hashlib.sha256(_safe_json(rows).encode("utf-8")).hexdigest(),
+            "event_count": event_count,
+            "sha256": digest.hexdigest(),
         }
+
+    def _iter_review_artifact_history(self, executions: list[Execution]):
+        history_keys = ("id", "execution_id", "path", "kind", "source", "sha256",
+                        "managed", "captured_at")
+        for execution in executions:
+            for artifact in self.store.iter_artifacts(
+                execution.id, include_deletions=True, page_size=1
+            ):
+                yield {key: artifact[key] for key in history_keys}
 
     def _review_artifact_snapshot(
         self,
@@ -1025,13 +1337,15 @@ class ThirdusController:
         *,
         outcome: str,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-        history_keys = ("id", "execution_id", "path", "kind", "source", "sha256",
-                        "managed", "captured_at")
-        history = [
-            {key: artifact[key] for key in history_keys}
-            for execution in executions
-            for artifact in self.store.list_artifacts(execution.id, include_deletions=True)
-        ]
+        history: list[dict[str, Any]] = []
+        history_bytes = 2
+        for artifact in self._iter_review_artifact_history(executions):
+            history_bytes += len(_safe_json(artifact).encode("utf-8")) + 1
+            if history_bytes > self._REVIEW_EVIDENCE_MAX_BYTES:
+                raise ValueError(
+                    "Review artifact history exceeds the no-truncation evidence package limit"
+                )
+            history.append(artifact)
         groups: dict[str, list[dict[str, Any]]] = {}
         verification: list[dict[str, Any]] = []
         for artifact in history:
@@ -1040,6 +1354,10 @@ class ThirdusController:
                     "artifact_id": artifact["id"], "current": False, "verified": False,
                     "reason": "historical deletion event; see persisted fileChange evidence",
                 })
+                continue
+            if str(artifact["kind"]).casefold() == REVIEW_EVIDENCE_BUNDLE_KIND:
+                # Review packages are immutable controller evidence, not user deliverables.
+                # Their own digest and file are verified through the review receipt.
                 continue
             key = os.path.normcase(os.path.normpath(str(artifact["path"])))
             groups.setdefault(key, []).append(artifact)
@@ -1120,7 +1438,7 @@ class ThirdusController:
         statuses: dict[str, str] = {}
         seen: set[str] = set()
         for match in re.finditer(
-            r"^[ \t]*(?:[-*][ \t]*)?(AC-?\d+|R\d+)[ \t]*:[ \t]*(PASS|FAIL|BLOCKED|NOT PROVEN)[ \t]*$",
+            r"^[ \t]*(?:[-*][ \t]*)?(?:\*\*)?(AC-?\d+|R\d+)[ \t]*:(?:\*\*)?[ \t]*(PASS|FAIL|BLOCKED|NOT PROVEN)[ \t]*$",
             reviewer_text, re.IGNORECASE | re.MULTILINE,
         ):
             criterion_id = match.group(1).upper().replace("-", "")
@@ -1136,11 +1454,11 @@ class ThirdusController:
         if unexpected:
             raise ValueError(f"Reviewer returned unknown criterion IDs: {', '.join(unexpected)}")
         intent_matches = list(re.finditer(
-            r"^[ \t]*Intent Fidelity[ \t]*:[ \t]*(PASS|CONTRACT DEFECT)[ \t]*$",
+            r"^[ \t]*(?:\*\*)?Intent Fidelity:(?:\*\*)?[ \t]*(PASS|CONTRACT DEFECT)[ \t]*$",
             reviewer_text, re.IGNORECASE | re.MULTILINE,
         ))
         judgment_matches = list(re.finditer(
-            r"^[ \t]*Terminal Judgment[ \t]*:[ \t]*(COMPLETE|REPAIR REQUIRED|BLOCKED|CONTRACT DEFECT)[ \t]*$",
+            r"^[ \t]*(?:\*\*)?Terminal Judgment:(?:\*\*)?[ \t]*(COMPLETE|REPAIR REQUIRED|BLOCKED|CONTRACT DEFECT)[ \t]*$",
             reviewer_text, re.IGNORECASE | re.MULTILINE,
         ))
         if len(intent_matches) != 1 or len(judgment_matches) != 1:
@@ -1264,7 +1582,7 @@ class ThirdusController:
             reviewer_execution_id, reviewer_thread_id, latest_turn_id, reviewer_text
         ):
             raise ValueError("Reviewer output was not persisted by the completed runtime history")
-        prepared = [event for event in self.store.list_events(reviewer_execution_id)
+        prepared = [event for event in self._all_events(reviewer_execution_id)
                     if event.method == "execution.assignment_prepared"]
         if (len(prepared) != 1 or prepared[0].payload.get("followup_kind") != "review"
                 or not re.fullmatch(r"[0-9a-f]{64}", str(
@@ -1273,9 +1591,14 @@ class ThirdusController:
             raise ValueError(
                 "Review execution has no durable review-time snapshot binding; run a fresh review"
             )
+        package_ref = self._verify_review_evidence_package(
+            objective, reviewer_execution_id,
+            prepared[0].payload.get("review_evidence_package"),
+        )
         current_executions = self.store.list_executions(objective_id)
         reviewed_executions = [item for item in current_executions if item.id != reviewer_execution_id]
         current_review_snapshot = self._review_objective_snapshot(objective, reviewed_executions)
+        current_review_snapshot["review_evidence_package"] = package_ref
         current_review_snapshot_sha256 = hashlib.sha256(
             _safe_json(current_review_snapshot).encode("utf-8")
         ).hexdigest()
@@ -1285,10 +1608,15 @@ class ThirdusController:
                 "Objective artifact or execution snapshot changed after review assignment; create a fresh review"
             )
         verdict = self._validate_review_verdict(objective, reviewer_text, outcome)
-        if any(self.store.list_artifacts(reviewer_execution_id, include_deletions=True)):
-            raise ValueError("Review execution changed workspace artifacts; create a fresh review")
+        reviewer_artifacts = self.store.list_artifacts(reviewer_execution_id, include_deletions=True)
+        if (len(reviewer_artifacts) != 1
+                or reviewer_artifacts[0]["id"] != package_ref["artifact_id"]
+                or reviewer_artifacts[0]["kind"] != REVIEW_EVIDENCE_BUNDLE_KIND
+                or reviewer_artifacts[0]["path"] != package_ref["path"]
+                or reviewer_artifacts[0]["sha256"] != package_ref["sha256"]):
+            raise ValueError("Review execution changed workspace artifacts outside its bound evidence package")
         artifact_snapshot, artifact_verification, artifact_history = self._review_artifact_snapshot(
-            objective, current_executions, outcome=outcome
+            objective, reviewed_executions, outcome=outcome
         )
         execution_ids = [item.id for item in current_executions]
         execution_state = _execution_review_snapshot(current_executions)
@@ -1301,6 +1629,7 @@ class ThirdusController:
             "criteria_verdicts": verdict["criteria"],
             "intent_fidelity": verdict["intent_fidelity"],
             "terminal_judgment": verdict["terminal_judgment"],
+            "review_evidence_package": package_ref,
             "artifact_verification": artifact_verification,
             "review_snapshot_sha256": assigned_review_snapshot_sha256,
             "rationale": rationale.strip(),
@@ -1327,6 +1656,54 @@ class ThirdusController:
         return self.store.append_event(
             self._controller_event_record(execution, method, payload, event_key=event_key)
         )
+
+    async def _execution_runtime_context(self, execution: Execution) -> dict[str, Any]:
+        resolver = getattr(self.runtime, "workspace_runtime_context", None)
+        if resolver is not None:
+            workspace_context = await resolver(Path(execution.workspace))
+        else:
+            # Lightweight test runtimes may expose only startup metadata. Production
+            # CodexRuntime always reads the effective model for this exact workspace.
+            model = (self.auth or {}).get("model")
+            workspace_context = {
+                "model": model,
+                "model_config_cwd": execution.workspace,
+                "model_source": "test_runtime_startup_metadata" if model else "unavailable",
+            }
+        return self._runtime_context(execution, workspace_context)
+
+    def _runtime_context(
+        self, execution: Execution, workspace_context: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        auth = self.auth or {}
+        keys = (
+            "auth_mode", "plan_type", "requires_openai_auth", "sdk_version",
+            "sandbox", "approval_mode",
+        )
+        return {
+            **{key: auth.get(key) for key in keys},
+            **(workspace_context or {}),
+            "execution_workspace": execution.workspace,
+        }
+
+    def _assert_effective_runtime_context_matches(
+        self, execution: Execution, actual: dict[str, Any]
+    ) -> None:
+        assignments = [event for event in self.store.list_events(execution.id, limit=20)
+                       if event.method == "execution.assignment_prepared"]
+        if not assignments:
+            return
+        expected = assignments[-1].payload.get("runtime_context")
+        if not isinstance(expected, dict):
+            return
+        keys = ("model", "model_config_cwd", "model_source", "sandbox", "approval_mode")
+        changed = [key for key in keys if expected.get(key) != actual.get(key)]
+        if changed:
+            fields = ", ".join(changed)
+            raise RuntimeError(
+                f"Effective Codex runtime context changed after assignment preparation ({fields}); "
+                "no turn was started"
+            )
 
     @staticmethod
     def _controller_event_record(
@@ -1428,9 +1805,12 @@ class ThirdusController:
             return None, None
         executions = self.store.list_executions(objective.id)
         current_ids = [item.id for item in executions]
-        events = [event for execution in executions for event in self._all_events(execution.id)]
-        reviews = [event for event in events if event.method == "objective.review_recorded"]
-        latest = max(reviews, key=lambda event: event.id) if reviews else None
+        try:
+            latest = self.store.latest_objective_event(objective.id, "objective.review_recorded")
+        except EventReadError as exc:
+            return f"The latest accepted review record is no longer verifiable: {exc}", exc.event_id
+        except KeyError as exc:
+            return f"The latest accepted review record is no longer verifiable: {exc}", None
         if latest is None or latest.payload.get("execution_ids") != current_ids:
             return "The execution set no longer matches the latest accepted review.", latest.id if latest else None
         contract_sha256 = hashlib.sha256(_safe_json({
@@ -1450,6 +1830,11 @@ class ThirdusController:
             return "The reviewed execution and evidence set is no longer identifiable.", latest.id
         basis_executions = [item for item in executions if item.id in set(basis_execution_ids)]
         try:
+            if not isinstance(reviewer_execution_id, str):
+                return "The accepted review package has no review execution binding.", latest.id
+            self._verify_review_evidence_package(
+                objective, reviewer_execution_id, latest.payload.get("review_evidence_package")
+            )
             if self._review_evidence_history_snapshot(basis_executions) != latest.payload.get(
                 "review_basis_evidence_event_history"
             ):
@@ -1648,6 +2033,18 @@ class ThirdusController:
                 await self.registry.select(workspace, execution.capability_id)
                 if execution.capability_id else None
             )
+            runtime_context = await self._execution_runtime_context(execution)
+            try:
+                self._assert_effective_runtime_context_matches(execution, runtime_context)
+            except RuntimeError as exc:
+                self._record_controller_event(execution.id, "execution.resume_deferred", {
+                    "execution_id": execution.id,
+                    "thread_id": execution.thread_id,
+                    "turn_id": latest_turn_id,
+                    "reason": str(exc),
+                    "runtime_context": runtime_context,
+                })
+                raise
             if capability is None:
                 turn = await self.runtime.resume_thread(
                     execution.thread_id, workspace, continuation.strip()
@@ -1663,6 +2060,7 @@ class ThirdusController:
             self._record_controller_event(execution.id, "execution.resumed", {
                 "thread_id": turn.thread_id, "turn_id": turn.turn_id,
                 "continuation_sha256": hashlib.sha256(continuation.strip().encode("utf-8")).hexdigest(),
+                "runtime_context": runtime_context,
             })
             self._spawn(execution.id, self._consume_turn(execution.id, turn))
             return {"execution_id": execution.id, "status": "running", "thread_id": turn.thread_id,
@@ -1958,7 +2356,9 @@ class ThirdusController:
         return target
 
     @classmethod
-    def _write_managed_json(cls, path: Path, value: dict[str, Any], workspace: Path) -> str:
+    def _write_managed_json(
+        cls, path: Path, value: dict[str, Any], workspace: Path, *, encoded_payload: bytes | None = None
+    ) -> str:
         root = cls._resolve_workspace_root(Path(workspace))
         lexical_path = Path(os.path.abspath(path))
         lexical_path.relative_to(root)
@@ -1969,7 +2369,9 @@ class ThirdusController:
                 raise ValueError(f"Refusing to write evidence through a workspace reparse point: {current}")
         resolved_parent = path.parent.resolve(strict=True)
         resolved_parent.relative_to(root)
-        payload = json.dumps(value, indent=2, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+        payload = encoded_payload if encoded_payload is not None else json.dumps(
+            value, indent=2, ensure_ascii=False, sort_keys=True, default=str
+        ).encode("utf-8")
         if cls._is_reparse_point(lexical_path):
             raise ValueError(f"Refusing to replace evidence through a workspace reparse point: {lexical_path}")
         descriptor, temp_name = tempfile.mkstemp(

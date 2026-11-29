@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
+REVIEW_EVIDENCE_BUNDLE_KIND = "review_evidence_bundle"
+
 
 class ObjectiveStatus(str, Enum):
     ACTIVE = "active"

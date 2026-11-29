@@ -2,20 +2,39 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 import ctypes
-from datetime import datetime, timezone
 import hashlib
 import json
 import os
-from pathlib import Path
 import sqlite3
 import stat
-from threading import RLock
-from typing import Any, Iterator
 import uuid
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from threading import RLock
+from typing import Any
 
-from .domain import Execution, ExecutionEvent, ExecutionStatus, Objective, ObjectiveStatus
+from .domain import (
+    REVIEW_EVIDENCE_BUNDLE_KIND,
+    Execution,
+    ExecutionEvent,
+    ExecutionStatus,
+    Objective,
+    ObjectiveStatus,
+)
+
+_MAX_EVENT_PAYLOAD_BYTES = 25 * 1024 * 1024
+_MAX_EVENT_PAGE_PAYLOAD_BYTES = 25 * 1024 * 1024
+
+
+class EventReadError(ValueError):
+    """An integrity or size failure tied to a known persisted event identity."""
+
+    def __init__(self, event_id: int, message: str) -> None:
+        super().__init__(message)
+        self.event_id = event_id
 
 
 def _now() -> str:
@@ -29,25 +48,52 @@ def _json(value: Any) -> str:
 def _event_history_snapshot_in_transaction(
     db: sqlite3.Connection, execution_ids: list[str]
 ) -> dict[str, Any]:
-    rows: list[dict[str, Any]] = []
+    """Hash event manifests with at most one bounded payload in memory."""
+    manifest_hash = hashlib.sha256()
+    manifest_hash.update(b"[")
+    event_count = 0
     for execution_id in execution_ids:
         events = db.execute(
             """SELECT id, execution_id, thread_id, turn_id, sequence, method, source,
-                      observed_at, payload_json, payload_sha256
+                      observed_at, payload_sha256,
+                      length(CAST(payload_json AS BLOB)) AS payload_bytes
                FROM events WHERE execution_id=? ORDER BY id""",
             (execution_id,),
-        ).fetchall()
+        )
         for event in events:
-            if hashlib.sha256(event["payload_json"].encode("utf-8")).hexdigest() != event["payload_sha256"]:
+            # Preflight the payload length in SQLite before selecting its text.
+            # Individual persisted events are capped at the same bound used for
+            # review packages; a corrupt/unbounded row cannot cause an arbitrary
+            # allocation during a transactional acceptance snapshot.
+            if event["payload_bytes"] > _MAX_EVENT_PAYLOAD_BYTES:
+                raise ValueError(
+                    f"Evidence event {event['id']} exceeds the snapshot payload limit"
+                )
+            payload_row = db.execute(
+                "SELECT payload_json FROM events WHERE id=?", (event["id"],)
+            ).fetchone()
+            if payload_row is None:
+                raise ValueError(f"Evidence event {event['id']} disappeared during snapshot")
+            payload_json = payload_row["payload_json"]
+            if len(payload_json.encode("utf-8")) > _MAX_EVENT_PAYLOAD_BYTES:
+                raise ValueError(
+                    f"Evidence event {event['id']} exceeds the snapshot payload limit"
+                )
+            if hashlib.sha256(payload_json.encode("utf-8")).hexdigest() != event["payload_sha256"]:
                 raise ValueError(f"Evidence integrity mismatch for event {event['id']}")
-            rows.append({
+            row = {
                 "id": event["id"], "execution_id": event["execution_id"],
                 "thread_id": event["thread_id"], "turn_id": event["turn_id"],
                 "sequence": event["sequence"], "method": event["method"],
                 "source": event["source"], "observed_at": event["observed_at"],
                 "payload_sha256": event["payload_sha256"],
-            })
-    return {"event_count": len(rows), "sha256": hashlib.sha256(_json(rows).encode("utf-8")).hexdigest()}
+            }
+            if event_count:
+                manifest_hash.update(b",")
+            manifest_hash.update(_json(row).encode("utf-8"))
+            event_count += 1
+    manifest_hash.update(b"]")
+    return {"event_count": event_count, "sha256": manifest_hash.hexdigest()}
 
 
 def _validated_workspace_path(path: Path) -> Path:
@@ -467,12 +513,15 @@ class StateStore:
             assignment_payload = json.loads(assignment_row["payload_json"]) if assignment_row else {}
             review_snapshot_sha256 = assignment_payload.get("review_snapshot_sha256")
             assigned_review_snapshot = assignment_payload.get("review_snapshot")
+            review_package = assignment_payload.get("review_evidence_package")
             if (assignment_payload.get("followup_kind") != "review"
                     or assignment_payload.get("capability_id") != reviewer["capability_id"]
+                    or not isinstance(review_package, dict)
                     or not isinstance(review_snapshot_sha256, str)
                     or len(review_snapshot_sha256) != 64
                     or any(character not in "0123456789abcdef" for character in review_snapshot_sha256)
                     or payload.get("review_snapshot_sha256") != review_snapshot_sha256
+                    or payload.get("review_evidence_package") != review_package
                     or not isinstance(assigned_review_snapshot, dict)
                     or expected_review_snapshot != assigned_review_snapshot
                     or hashlib.sha256(_json(expected_review_snapshot).encode("utf-8")).hexdigest()
@@ -518,6 +567,20 @@ class StateStore:
                    WHERE e.objective_id=?
                    ORDER BY e.created_at, e.id, a.captured_at, a.id""", (objective_id,)
             ).fetchall()]
+            reviewer_package_rows = [row for row in current_artifact_history
+                                     if row["execution_id"] == reviewer_execution_id
+                                     and row["kind"].casefold() == REVIEW_EVIDENCE_BUNDLE_KIND]
+            if (len(reviewer_package_rows) != 1
+                    or reviewer_package_rows[0]["id"] != review_package.get("artifact_id")
+                    or reviewer_package_rows[0]["path"] != review_package.get("path")
+                    or reviewer_package_rows[0]["sha256"] != review_package.get("sha256")
+                    or reviewer_package_rows[0]["source"] != "thirdus_review_evidence"
+                    or not reviewer_package_rows[0]["managed"]):
+                raise ValueError("Review evidence package registration does not match the assignment receipt")
+            if any(row["execution_id"] == reviewer_execution_id
+                   and row["kind"].casefold() != REVIEW_EVIDENCE_BUNDLE_KIND
+                   for row in current_artifact_history):
+                raise ValueError("Review execution changed workspace artifacts outside its evidence package")
             reviewed_execution_ids = [row["id"] for row in reviewed_execution_rows]
             reviewed_artifact_history = [row for row in current_artifact_history
                                          if row["execution_id"] != reviewer_execution_id]
@@ -525,7 +588,11 @@ class StateStore:
                 db, reviewed_execution_ids
             )
             review_artifact_verification = expected_review_snapshot.get("artifact_verification")
-            artifact_history_ids = {row["id"] for row in reviewed_artifact_history}
+            deliverable_artifact_history = [
+                row for row in reviewed_artifact_history
+                if row["kind"].casefold() != REVIEW_EVIDENCE_BUNDLE_KIND
+            ]
+            artifact_history_ids = {row["id"] for row in deliverable_artifact_history}
             represented_artifact_ids: list[str] = []
             verified_artifact_ids: list[str] = []
             if isinstance(review_artifact_verification, list):
@@ -543,7 +610,7 @@ class StateStore:
                     if (item.get("current") is True and item.get("verified") is True
                             and isinstance(artifact_id, str)):
                         verified_artifact_ids.append(artifact_id)
-            history_by_id = {row["id"]: row for row in reviewed_artifact_history}
+            history_by_id = {row["id"]: row for row in deliverable_artifact_history}
             verified_current_artifacts = [{
                 "id": artifact_id,
                 "execution_id": history_by_id[artifact_id]["execution_id"],
@@ -558,6 +625,7 @@ class StateStore:
                 and expected_review_snapshot.get("execution_state") == reviewed_execution_state
                 and expected_review_snapshot.get("evidence_event_history") == current_review_event_history
                 and expected_review_snapshot.get("artifact_history") == reviewed_artifact_history
+                and expected_review_snapshot.get("review_evidence_package") == review_package
                 and expected_review_snapshot.get("current_artifacts") == expected_artifacts
                 and isinstance(review_artifact_verification, list)
                 and len(represented_artifact_ids) == len(set(represented_artifact_ids))
@@ -567,8 +635,9 @@ class StateStore:
             )
             if not review_snapshot_valid:
                 raise ValueError("Review assignment basis does not match the current objective database state")
-            if any(row["execution_id"] == reviewer_execution_id for row in current_artifact_history):
-                raise ValueError("Review execution changed workspace artifacts; record a fresh review")
+            if (len([row for row in current_artifact_history
+                     if row["execution_id"] == reviewer_execution_id]) != 1):
+                raise ValueError("Review execution changed workspace artifacts outside its evidence package")
             history_by_id = {row["id"]: row for row in current_artifact_history}
             if len({row["id"] for row in expected_artifacts}) != len(expected_artifacts):
                 raise ValueError("Objective review snapshot contains duplicate artifact IDs")
@@ -580,7 +649,7 @@ class StateStore:
                     raise ValueError("Current artifact snapshot is not a matching persisted artifact version")
             if (current_ids != expected_execution_ids
                     or current_execution_state != expected_execution_state
-                    or current_artifact_history != expected_artifact_history):
+                    or reviewed_artifact_history != expected_artifact_history):
                 raise ValueError("Objective changed while review was being recorded; review snapshot is stale")
             reviewer_event_history = _event_history_snapshot_in_transaction(db, [reviewer_execution_id])
             event = self._append_event_in_transaction(db, {
@@ -1144,15 +1213,142 @@ class StateStore:
             payload=json.loads(payload_json), payload_sha256=row["payload_sha256"],
         )
 
-    def list_events(self, execution_id: str, after_id: int = 0, limit: int = 100) -> list[ExecutionEvent]:
+    def list_events(
+        self, execution_id: str, after_id: int = 0, limit: int = 100,
+    ) -> list[ExecutionEvent]:
         if limit < 1 or limit > 1000:
             raise ValueError("Evidence page size must be between 1 and 1000")
+        return list(self.iter_events(
+            execution_id,
+            after_id=after_id,
+            limit=limit,
+            max_total_payload_bytes=_MAX_EVENT_PAGE_PAYLOAD_BYTES,
+        ))
+
+    def latest_objective_event(self, objective_id: str, method: str) -> ExecutionEvent | None:
+        """Read and verify only the latest matching objective event."""
         with self._connect() as db:
-            rows = db.execute(
-                "SELECT * FROM events WHERE execution_id=? AND id>? ORDER BY id LIMIT ?",
-                (execution_id, after_id, limit),
-            ).fetchall()
-        return [self._event(row) for row in rows]
+            row = db.execute(
+                """SELECT ev.id, ev.execution_id, ev.thread_id, ev.turn_id, ev.sequence,
+                          ev.method, ev.source, ev.observed_at, ev.payload_sha256,
+                          length(CAST(ev.payload_json AS BLOB)) AS payload_bytes
+                   FROM events ev JOIN executions ex ON ex.id=ev.execution_id
+                   WHERE ex.objective_id=? AND ev.method=? ORDER BY ev.id DESC LIMIT 1""",
+                (objective_id, method),
+            ).fetchone()
+            if row is None:
+                return None
+            if row["payload_bytes"] > _MAX_EVENT_PAYLOAD_BYTES:
+                raise EventReadError(
+                    row["id"],
+                    f"Evidence event {row['id']} exceeds the latest-event payload limit"
+                )
+            payload_row = db.execute(
+                "SELECT payload_json FROM events WHERE id=?", (row["id"],)
+            ).fetchone()
+            if payload_row is None:
+                raise EventReadError(
+                    row["id"], f"Evidence event {row['id']} disappeared during objective lookup"
+                )
+            event_row = dict(row)
+            event_row["payload_json"] = payload_row["payload_json"]
+            try:
+                return self._event(event_row)
+            except ValueError as exc:
+                raise EventReadError(row["id"], str(exc)) from exc
+
+    def iter_events(
+        self, execution_id: str, *,
+        after_id: int = 0,
+        limit: int | None = None,
+        max_payload_field_bytes: int | Callable[[], int] | None = None,
+        max_total_payload_bytes: int | None = None,
+    ) -> Iterator[ExecutionEvent]:
+        """Yield integrity-checked events one at a time, optionally bounding each payload."""
+        if limit is not None and (limit < 1 or limit > 1000):
+            raise ValueError("Evidence page size must be between 1 and 1000")
+        if max_total_payload_bytes is not None and max_total_payload_bytes < 1:
+            raise ValueError("Evidence page has no remaining payload budget")
+        with self._connect() as db:
+            query = """SELECT id, execution_id, thread_id, turn_id, sequence, method, source,
+                              observed_at, payload_sha256,
+                              length(CAST(payload_json AS BLOB)) AS payload_bytes
+                       FROM events WHERE execution_id=? AND id>? ORDER BY id"""
+            parameters: tuple[Any, ...] = (execution_id, after_id)
+            if limit is not None:
+                query += " LIMIT ?"
+                parameters += (limit,)
+            cursor = db.execute(query, parameters)
+            total_payload_bytes = 0
+            for row in cursor:
+                if (max_total_payload_bytes is not None
+                        and total_payload_bytes + row["payload_bytes"] > max_total_payload_bytes):
+                    raise ValueError(
+                        f"Evidence page exceeds its payload limit at event {row['id']}"
+                    )
+                total_payload_bytes += row["payload_bytes"]
+                payload_limit = (
+                    max_payload_field_bytes() if callable(max_payload_field_bytes)
+                    else max_payload_field_bytes
+                )
+                if payload_limit is not None:
+                    if payload_limit < 0:
+                        raise ValueError("Evidence package has no remaining payload budget")
+                    if row["payload_bytes"] > payload_limit:
+                        raise ValueError(
+                            f"Evidence event {row['id']} exceeds the review package event payload limit"
+                        )
+                payload_row = db.execute(
+                    "SELECT payload_json FROM events WHERE id=?", (row["id"],)
+                ).fetchone()
+                if payload_row is None:
+                    raise ValueError(f"Evidence event {row['id']} disappeared during package creation")
+                payload_json = payload_row["payload_json"]
+                if (payload_limit is not None
+                        and len(payload_json.encode("utf-8")) > payload_limit):
+                    raise ValueError(
+                        f"Evidence event {row['id']} exceeds the review package event payload limit"
+                    )
+                event_row = dict(row)
+                event_row["payload_json"] = payload_json
+                yield self._event(event_row)
+
+    def iter_event_manifest(
+        self, execution_id: str, *, max_payload_bytes: int | None = None
+    ) -> Iterator[dict[str, Any]]:
+        """Yield integrity-checked event metadata without decoding or retaining payload histories."""
+        with self._connect() as db:
+            cursor = db.execute(
+                """SELECT id, execution_id, thread_id, turn_id, sequence, method, source,
+                          observed_at, payload_sha256, length(CAST(payload_json AS BLOB)) AS payload_bytes
+                   FROM events WHERE execution_id=? ORDER BY id""",
+                (execution_id,),
+            )
+            for row in cursor:
+                payload_limit = _MAX_EVENT_PAYLOAD_BYTES if max_payload_bytes is None else max_payload_bytes
+                if row["payload_bytes"] > payload_limit:
+                    raise ValueError(
+                        f"Evidence event {row['id']} exceeds the review package event payload limit"
+                    )
+                payload_row = db.execute(
+                    "SELECT payload_json FROM events WHERE id=?", (row["id"],)
+                ).fetchone()
+                if payload_row is None:
+                    raise ValueError(f"Evidence event {row['id']} disappeared during review snapshot")
+                payload_json = payload_row["payload_json"]
+                if len(payload_json.encode("utf-8")) > payload_limit:
+                    raise ValueError(
+                        f"Evidence event {row['id']} exceeds the review package event payload limit"
+                    )
+                if hashlib.sha256(payload_json.encode("utf-8")).hexdigest() != row["payload_sha256"]:
+                    raise ValueError(f"Evidence integrity mismatch for event {row['id']}")
+                yield {
+                    "id": row["id"], "execution_id": row["execution_id"],
+                    "thread_id": row["thread_id"], "turn_id": row["turn_id"],
+                    "sequence": row["sequence"], "method": row["method"],
+                    "source": row["source"], "observed_at": row["observed_at"],
+                    "payload_sha256": row["payload_sha256"],
+                }
 
     def has_persisted_agent_message(
         self, execution_id: str, thread_id: str, turn_id: str, text: str
@@ -1188,6 +1384,22 @@ class StateStore:
             sql += " ORDER BY captured_at, id"
             rows = db.execute(sql, (execution_id,)).fetchall()
         return [dict(row) for row in rows]
+
+    def iter_artifacts(
+        self, execution_id: str, *, include_deletions: bool = False, page_size: int = 100
+    ) -> Iterator[dict[str, Any]]:
+        """Yield artifact history in small ordered pages for bounded review snapshots."""
+        if page_size < 1 or page_size > 1000:
+            raise ValueError("Artifact page size must be between 1 and 1000")
+        with self._connect() as db:
+            sql = "SELECT * FROM artifacts WHERE execution_id=?"
+            if not include_deletions:
+                sql += " AND lower(kind)!='delete'"
+            sql += " ORDER BY captured_at, id"
+            cursor = db.execute(sql, (execution_id,))
+            while rows := cursor.fetchmany(page_size):
+                for row in rows:
+                    yield dict(row)
 
     def list_executions(self, objective_id: str) -> list[Execution]:
         with self._connect() as db:

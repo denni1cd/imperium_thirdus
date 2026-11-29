@@ -133,6 +133,9 @@ class CodexRuntime:
             "auth_mode": account_type,
             "plan_type": account_data.get("planType") or limits.get("planType"),
             "requires_openai_auth": response.requires_openai_auth,
+            "sdk_version": SDK_VERSION,
+            "sandbox": self.sandbox.value,
+            "approval_mode": self.approval_mode.value,
             "rate_limit_reached_type": reached,
             "primary": {
                 "used_percent": primary.get("usedPercent"),
@@ -144,7 +147,22 @@ class CodexRuntime:
             },
             "credits_available": credits.get("hasCredits"),
             "credits_unlimited": credits.get("unlimited"),
-            "sdk_version": SDK_VERSION,
+        }
+
+    async def workspace_runtime_context(self, cwd: Path) -> dict[str, Any]:
+        """Read effective Codex config using the same cwd as the execution thread."""
+        lexical = Path(os.path.abspath(Path(cwd).expanduser()))
+        root = lexical.resolve(strict=True)
+        if os.path.normcase(str(root)) != os.path.normcase(str(lexical)):
+            raise ValueError(f"Refusing workspace config lookup through a symlink or junction: {lexical}")
+        if not root.is_dir():
+            raise NotADirectoryError(root)
+        response = await self._app_server_request("config/read", {"cwd": str(root)})
+        config = response.get("config", {}) if isinstance(response, dict) else {}
+        return {
+            "model": config.get("model") if isinstance(config, dict) else None,
+            "model_config_cwd": str(root),
+            "model_source": "app_server_config_read_effective_workspace",
         }
 
     async def discover_skills(self, cwd: Path) -> list[dict[str, Any]]:

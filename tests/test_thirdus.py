@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from contextlib import redirect_stdout
 import hashlib
 from io import StringIO
@@ -13,6 +14,7 @@ import sys
 import tempfile
 import textwrap
 import time
+from typing import Any
 import unittest
 
 from imperium_thirdus.context import (
@@ -28,6 +30,7 @@ from imperium_thirdus.controller import ThirdusController
 from imperium_thirdus.domain import Capability, ExecutionStatus, ObjectiveStatus
 from imperium_thirdus.event_dispatch import EventDispatcher
 from imperium_thirdus.cli import _load_event_rules, _status, build_parser
+from imperium_thirdus import store as store_module
 from imperium_thirdus.store import StateStore
 
 
@@ -105,6 +108,40 @@ class GatedRuntime(FakeRuntime):
         self.messages.append((thread_id, turn_id, text))
 
 
+def _add_store_test_review_package(
+    store: StateStore, objective: Any, reviewer: Any, snapshot: dict[str, Any]
+) -> dict[str, Any]:
+    from imperium_thirdus.controller import _safe_json
+    from imperium_thirdus.domain import REVIEW_EVIDENCE_BUNDLE_KIND
+
+    basis_sha256 = hashlib.sha256(_safe_json(snapshot).encode("utf-8")).hexdigest()
+    package = {
+        "schema": "imperium-thirdus-review-evidence-v1",
+        "review_execution_id": reviewer.id,
+        "review_basis_sha256": basis_sha256,
+        "objective": {"id": objective.id},
+        "event_count": snapshot["evidence_event_history"]["event_count"],
+        "artifact_count": len(snapshot["current_artifacts"]),
+    }
+    content = json.dumps(package, indent=2, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+    path = (Path(objective.workspace) / ".imperium-thirdus" / "evidence" / objective.id / reviewer.id
+            / f"review-evidence-{reviewer.id}.json")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
+    digest = hashlib.sha256(content).hexdigest()
+    artifact_id = store.add_artifact(
+        reviewer.id, str(path), REVIEW_EVIDENCE_BUNDLE_KIND, "thirdus_review_evidence", digest, managed=True
+    )
+    reference = {
+        "schema": package["schema"], "path": str(path), "sha256": digest,
+        "artifact_id": artifact_id, "prepackage_basis_sha256": basis_sha256,
+        "execution_count": len(snapshot["executions"]), "event_count": package["event_count"],
+        "artifact_count": package["artifact_count"], "byte_count": len(content),
+    }
+    snapshot["review_evidence_package"] = reference
+    return reference
+
+
 class ThirdusStoreTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
@@ -113,6 +150,68 @@ class ThirdusStoreTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.temp.cleanup()
+
+    def test_transaction_event_snapshot_bounds_payload_before_fetch(self) -> None:
+        from unittest.mock import patch
+
+        _objective, execution = self.store.create_objective_with_execution(
+            "bounded transaction snapshot", [], str(self.root), None
+        )
+        oversized = self.store.append_event({
+            "execution_id": execution.id,
+            "event_key": "oversized-transaction-snapshot-payload",
+            "method": "test.large_evidence",
+            "source": "test_fixture",
+            "payload": {"content": "x" * 2000},
+        })
+        statements: list[str] = []
+        with (
+            patch.object(store_module, "_MAX_EVENT_PAYLOAD_BYTES", 100),
+            self.store._connect() as db,
+        ):
+            db.set_trace_callback(statements.append)
+            with self.assertRaisesRegex(ValueError, "exceeds the snapshot payload limit"):
+                store_module._event_history_snapshot_in_transaction(db, [execution.id])
+
+        self.assertFalse(any(
+            statement.startswith("SELECT payload_json FROM events WHERE id=")
+            and statement.endswith(str(oversized.id))
+            for statement in statements
+        ), "transaction snapshots must check SQLite byte length before fetching event text")
+
+    def test_list_events_bounds_page_payload_before_fetch(self) -> None:
+        from unittest.mock import patch
+
+        _objective, execution = self.store.create_objective_with_execution(
+            "bounded event page", [], str(self.root), None
+        )
+        oversized = self.store.append_event({
+            "execution_id": execution.id,
+            "event_key": "oversized-event-page-payload",
+            "method": "test.large_evidence",
+            "source": "test_fixture",
+            "payload": {"content": "x" * 2000},
+        })
+        original_connect = sqlite3.connect
+        statements: list[str] = []
+
+        def traced_connect(*args, **kwargs):
+            connection = original_connect(*args, **kwargs)
+            connection.set_trace_callback(statements.append)
+            return connection
+
+        with (
+            patch.object(store_module, "_MAX_EVENT_PAGE_PAYLOAD_BYTES", 100),
+            patch("imperium_thirdus.store.sqlite3.connect", side_effect=traced_connect),
+            self.assertRaisesRegex(ValueError, "Evidence page exceeds its payload limit"),
+        ):
+            self.store.list_events(execution.id, limit=100)
+
+        self.assertFalse(any(
+            statement.startswith("SELECT payload_json FROM events WHERE id=")
+            and statement.endswith(str(oversized.id))
+            for statement in statements
+        ), "event pages must reject over-budget payloads before fetching their text")
 
     def test_stale_acceptance_invalidation_cannot_clobber_a_newer_review(self) -> None:
         from imperium_thirdus.controller import _execution_review_snapshot, _safe_json
@@ -141,6 +240,9 @@ class ThirdusStoreTests(unittest.TestCase):
             review_snapshot = controller._review_objective_snapshot(
                 current_objective, reviewed_executions
             )
+            package_ref = _add_store_test_review_package(
+                target_store, current_objective, reviewer, review_snapshot
+            )
             review_snapshot_sha256 = hashlib.sha256(_safe_json(review_snapshot).encode("utf-8")).hexdigest()
             target_store.append_event({
                 "execution_id": execution_id,
@@ -148,6 +250,7 @@ class ThirdusStoreTests(unittest.TestCase):
                 "method": "execution.assignment_prepared",
                 "source": "test_fixture",
                 "payload": {"followup_kind": "review", "capability_id": "strategerium",
+                            "review_evidence_package": package_ref,
                             "review_snapshot_sha256": review_snapshot_sha256,
                             "review_snapshot": review_snapshot},
             })
@@ -158,6 +261,7 @@ class ThirdusStoreTests(unittest.TestCase):
                     "workspace": current_objective.workspace,
                 }).encode("utf-8")).hexdigest(),
                 "review_snapshot_sha256": review_snapshot_sha256,
+                "review_evidence_package": package_ref,
             }
             return target_store.record_objective_review(
                 objective.id, execution_id, "accepted", payload,
@@ -192,6 +296,27 @@ class ThirdusStoreTests(unittest.TestCase):
         self.assertFalse(invalidated)
         self.assertEqual(self.store.get_objective(objective.id).acceptance_status, "accepted")
 
+        with self.store._connect() as db:
+            db.execute("UPDATE events SET payload_json='{}' WHERE id=?", (fresh_review_event.id,))
+        controller = ThirdusController(
+            self.store, FakeRuntime(), FakeRegistry(Capability("strategerium", "test", "test")),
+            event_rules=[],
+        )
+        summary = asyncio.run(controller.get_objective(objective.id))
+        self.assertEqual(summary["acceptance_status"], "pending_review")
+        with self.store._connect() as db:
+            invalidation = db.execute(
+                """SELECT payload_json FROM events
+                   WHERE method='objective.acceptance_invalidated'
+                     AND execution_id IN (SELECT id FROM executions WHERE objective_id=?)
+                   ORDER BY id DESC LIMIT 1""",
+                (objective.id,),
+            ).fetchone()
+        self.assertIsNotNone(invalidation)
+        invalidation_payload = json.loads(invalidation["payload_json"])
+        self.assertEqual(invalidation_payload["invalidated_review_event_id"], fresh_review_event.id)
+        self.assertIn("no longer verifiable", invalidation_payload["reason"])
+
     def test_accepted_review_invalidates_when_persisted_source_evidence_changes(self) -> None:
         from imperium_thirdus.controller import _execution_review_snapshot, _safe_json
 
@@ -219,6 +344,7 @@ class ThirdusStoreTests(unittest.TestCase):
             event_rules=[],
         )
         basis = controller._review_objective_snapshot(objective, [self.store.get_execution(first.id)])
+        package_ref = _add_store_test_review_package(self.store, objective, reviewer, basis)
         basis_sha256 = hashlib.sha256(_safe_json(basis).encode("utf-8")).hexdigest()
         self.store.append_event({
             "execution_id": reviewer.id,
@@ -226,7 +352,8 @@ class ThirdusStoreTests(unittest.TestCase):
             "method": "execution.assignment_prepared",
             "source": "test_fixture",
             "payload": {"followup_kind": "review", "capability_id": "strategerium",
-                        "review_snapshot": basis, "review_snapshot_sha256": basis_sha256},
+                        "review_snapshot": basis, "review_snapshot_sha256": basis_sha256,
+                        "review_evidence_package": package_ref},
         })
         contract_sha256 = hashlib.sha256(_safe_json({
             "original_request": objective.original_request,
@@ -237,6 +364,7 @@ class ThirdusStoreTests(unittest.TestCase):
         accepted = self.store.record_objective_review(
             objective.id, reviewer.id, "accepted",
             {"contract_sha256": contract_sha256, "review_snapshot_sha256": basis_sha256,
+             "review_evidence_package": package_ref,
              "reviewer_execution_id": reviewer.id, "reviewer_thread_id": "reviewer-child",
              "reviewer_message": "Criterion Results: AC1 PASS",
              "reviewer_message_sha256": hashlib.sha256(
@@ -255,7 +383,12 @@ class ThirdusStoreTests(unittest.TestCase):
             "source": "sdk_stream",
             "payload": {"url": "https://example.test", "title": "changed source evidence"},
         })
-        summary = asyncio.run(controller.get_objective(objective.id))
+        from unittest.mock import patch
+        with patch.object(
+            controller, "_all_events",
+            side_effect=AssertionError("accepted-state checking must not materialize all event payloads"),
+        ):
+            summary = asyncio.run(controller.get_objective(objective.id))
         self.assertEqual(summary["acceptance_status"], "pending_review")
         invalidation = [event for execution in self.store.list_executions(objective.id)
                         for event in self.store.list_events(execution.id)
@@ -292,6 +425,7 @@ class ThirdusStoreTests(unittest.TestCase):
         )
         self.assertEqual(len(basis["current_artifacts"]), 1)
         basis["current_artifacts"] = []
+        package_ref = _add_store_test_review_package(self.store, objective, reviewer, basis)
         basis_sha256 = hashlib.sha256(_safe_json(basis).encode("utf-8")).hexdigest()
         self.store.append_event({
             "execution_id": reviewer.id,
@@ -299,7 +433,8 @@ class ThirdusStoreTests(unittest.TestCase):
             "method": "execution.assignment_prepared",
             "source": "test_fixture",
             "payload": {"followup_kind": "review", "capability_id": "strategerium",
-                        "review_snapshot": basis, "review_snapshot_sha256": basis_sha256},
+                        "review_snapshot": basis, "review_snapshot_sha256": basis_sha256,
+                        "review_evidence_package": package_ref},
         })
         contract_sha256 = hashlib.sha256(_safe_json({
             "original_request": objective.original_request,
@@ -310,7 +445,8 @@ class ThirdusStoreTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Review assignment basis"):
             self.store.record_objective_review(
                 objective.id, reviewer.id, "accepted",
-                {"contract_sha256": contract_sha256, "review_snapshot_sha256": basis_sha256},
+                {"contract_sha256": contract_sha256, "review_snapshot_sha256": basis_sha256,
+                 "review_evidence_package": package_ref},
                 [item.id for item in executions], _execution_review_snapshot(executions),
                 basis["current_artifacts"], basis["artifact_history"], basis,
             )
@@ -812,6 +948,25 @@ class CodexRuntimeConfigTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Refusing execution"):
                 asyncio.run(CodexRuntime().start())
 
+    def test_effective_model_config_is_read_for_the_execution_workspace(self) -> None:
+        class WorkspaceConfigRuntime(CodexRuntime):
+            def __init__(self) -> None:
+                super().__init__()
+                self.requests: list[tuple[str, dict[str, object]]] = []
+
+            async def _app_server_request(self, method: str, params: dict[str, object]) -> object:
+                self.requests.append((method, params))
+                return {"config": {"model": "gpt-workspace-override"}}
+
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = WorkspaceConfigRuntime()
+            context = asyncio.run(runtime.workspace_runtime_context(Path(directory)))
+
+        self.assertEqual(runtime.requests[0][0], "config/read")
+        self.assertEqual(runtime.requests[0][1]["cwd"], str(Path(directory).resolve()))
+        self.assertEqual(context["model"], "gpt-workspace-override")
+        self.assertEqual(context["model_source"], "app_server_config_read_effective_workspace")
+
 
 class IsolationAndDispatchTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
@@ -994,6 +1149,13 @@ class IsolationAndDispatchTests(unittest.IsolatedAsyncioTestCase):
                 self.resumed.append((thread_id, "interrupted-turn", prompt))
                 return RuntimeTurn(thread_id, "resumed-turn", None)
 
+            async def workspace_runtime_context(self, cwd: Path) -> dict[str, object]:
+                return {
+                    "model": "gpt-resume-workspace",
+                    "model_config_cwd": str(cwd),
+                    "model_source": "app_server_config_read_effective_workspace",
+                }
+
             async def stream(self, turn: RuntimeTurn):
                 yield {
                     "thread_id": turn.thread_id,
@@ -1042,11 +1204,88 @@ class IsolationAndDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(runtime.resumed, [("resume-thread", "interrupted-turn", "continue after the interruption")])
         self.assertEqual(current.status, ExecutionStatus.COMPLETED)
         self.assertEqual(current.turn_id, "resumed-turn")
+        resumed_event = next(
+            event for event in self.store.list_events(execution.id)
+            if event.method == "execution.resumed"
+        )
+        self.assertEqual(resumed_event.payload["runtime_context"]["model"], "gpt-resume-workspace")
+        self.assertEqual(
+            resumed_event.payload["runtime_context"]["model_config_cwd"], str(self.workspace)
+        )
         self.assertEqual([(event.turn_id, event.payload["status"]) for event in terminal], [
             ("interrupted-turn", "interrupted"),
             ("interrupted-turn", "interrupted"),
             ("resumed-turn", "completed"),
         ])
+        await controller.stop()
+
+    async def test_resume_of_review_is_deferred_if_effective_model_changed(self) -> None:
+        class ChangedConfigRuntime(GatedRuntime):
+            def __init__(self) -> None:
+                super().__init__()
+                self.resume_calls = 0
+
+            async def start(self) -> dict[str, str]:
+                return {"auth_mode": "chatgpt", "plan_type": "team"}
+
+            async def inspect_thread(self, thread_id: str) -> dict[str, object]:
+                return {
+                    "status": "idle",
+                    "turns": [{"id": "old-turn", "status": "interrupted"}],
+                    "events": [],
+                    "coverage": {"turn_history": "complete"},
+                }
+
+            async def workspace_runtime_context(self, cwd: Path) -> dict[str, object]:
+                return {
+                    "model": "gpt-6-project-override",
+                    "model_config_cwd": str(cwd),
+                    "model_source": "app_server_config_read_effective_workspace",
+                }
+
+            async def resume_thread(self, *_args, **_kwargs) -> RuntimeTurn:
+                self.resume_calls += 1
+                raise AssertionError("review continuation must not use a different effective model")
+
+        capability = Capability("strategerium", "skill", "strategy")
+        objective = self.store.create_objective("approved contract", ["criterion"], str(self.workspace))
+        execution = self.store.create_execution(
+            objective.id, str(self.workspace), capability.id, kind="review"
+        )
+        expected_context = {
+            "model": "gpt-6-luna", "model_config_cwd": str(self.workspace),
+            "model_source": "app_server_config_read_effective_workspace",
+            "sandbox": "workspace-write", "approval_mode": "auto_review",
+        }
+        self.store.append_event({
+            "execution_id": execution.id, "event_key": "resume-review-assignment",
+            "method": "execution.assignment_prepared", "source": "test_fixture",
+            "payload": {"followup_kind": "review", "capability_id": capability.id,
+                        "runtime_context": expected_context},
+        })
+        self.store.set_execution_runtime(execution.id, "resume-review-thread", "old-turn")
+        self.store.set_execution_status_with_event(execution.id, ExecutionStatus.INTERRUPTED, {
+            "execution_id": execution.id, "event_key": "terminal:resume-model-change",
+            "thread_id": "resume-review-thread", "turn_id": "old-turn", "sequence": 0,
+            "method": "execution.terminal", "source": "test_fixture",
+            "payload": {"status": "interrupted", "thread_id": "resume-review-thread",
+                        "turn_id": "old-turn"},
+        }, thread_id="resume-review-thread", turn_id="old-turn")
+        runtime = ChangedConfigRuntime()
+        controller = ThirdusController(self.store, runtime, FakeRegistry(capability), event_rules=[])
+        await controller.start()
+
+        with self.assertRaisesRegex(RuntimeError, "changed after assignment preparation"):
+            await controller.resume(execution.id, "continue the same review")
+
+        self.assertEqual(runtime.resume_calls, 0)
+        deferred = [event for event in self.store.list_events(execution.id)
+                    if event.method == "execution.resume_deferred"]
+        self.assertEqual(len(deferred), 1)
+        self.assertEqual(
+            deferred[0].payload["runtime_context"]["model"], "gpt-6-project-override"
+        )
+        self.assertEqual(self.store.get_execution(execution.id).status, ExecutionStatus.INTERRUPTED)
         await controller.stop()
 
     async def test_resuming_after_legacy_recoverable_receipt_preserves_and_reconciles_it(self) -> None:
@@ -2913,6 +3152,428 @@ class FunctionalRecoveryTests(unittest.IsolatedAsyncioTestCase):
         ))
         await controller.stop()
 
+    async def test_review_assignment_uses_hash_bound_evidence_package_not_nested_cli(self) -> None:
+        class Runtime(GatedRuntime):
+            def __init__(self) -> None:
+                super().__init__()
+                self.runtime_context_requests: list[str] = []
+                self.prompts: list[str] = []
+
+            async def workspace_runtime_context(self, cwd: Path) -> dict[str, object]:
+                self.runtime_context_requests.append(str(cwd))
+                return {
+                    "model": "gpt-6-luna",
+                    "model_config_cwd": str(cwd),
+                    "model_source": "app_server_config_read_effective_workspace",
+                }
+
+            async def start(self) -> dict[str, object]:
+                return {"auth_mode": "chatgpt", "plan_type": "team", "model": "gpt-6-luna"}
+
+            async def begin_turn(self, thread: RuntimeThread, prompt: str, _capability=None) -> RuntimeTurn:
+                self.prompts.append(prompt)
+                return RuntimeTurn(thread.id, f"turn-{thread.id}", None)
+
+            async def stream(self, turn: RuntimeTurn):
+                yield {
+                    "thread_id": turn.thread_id, "turn_id": turn.turn_id, "sequence": 1,
+                    "method": "turn/completed", "source": "sdk_stream",
+                    "payload": {"turn": {"status": "completed"}},
+                }
+
+            async def inspect_thread(self, thread_id: str) -> dict[str, object]:
+                return {
+                    "thread_id": thread_id, "status": "idle",
+                    "turns": [{"id": f"turn-{thread_id}", "status": "completed"}],
+                    "thread_turns": {thread_id: [{"id": f"turn-{thread_id}", "status": "completed"}]},
+                    "events": [],
+                    "coverage": {
+                        "turn_history": "complete", "child_thread_enumeration": "complete",
+                        "recovered_threads": [thread_id], "warnings": [],
+                    },
+                }
+
+        runtime = Runtime()
+        capability = Capability("strategerium", "skill", "strategy")
+        controller = ThirdusController(self.store, runtime, FakeRegistry(capability), event_rules=[])
+        controller.auth = {"auth_mode": "chatgpt", "plan_type": "team", "model": "gpt-6-luna"}
+        approved_contract = (
+            "Approved household contract\nAcceptance criteria:\n- AC1: inspect the actual plan.\n"
+            "Independent Rules Lawyer contract review: CONTRACT APPROVED."
+        )
+        objective, source = self.store.create_objective_with_execution(
+            approved_contract, ["Preserve raw source evidence and provenance."], str(self.workspace), None,
+        )
+        self.store.set_execution_status(source.id, ExecutionStatus.COMPLETED, result="READY FOR REVIEW")
+        plan = self.workspace / "household-plan.md"
+        plan.write_text("Actual plan bytes for independent review.", encoding="utf-8")
+        artifact_id = controller.register_artifact(
+            source.id, str(plan), expected_sha256=hashlib.sha256(plan.read_bytes()).hexdigest(), kind="checklist"
+        )
+        evidence = self.store.append_event({
+            "execution_id": source.id, "event_key": "official-source-retrieval",
+            "thread_id": "source-thread", "turn_id": "source-turn", "sequence": 7,
+            "method": "webSearch", "source": "app_server_recovery",
+            "payload": {"query": "official emergency preparedness guidance", "results": [
+                {"title": "Agency source", "url": "https://example.gov/preparedness"}
+            ]},
+        })
+        controller.require_review(objective.id, reason="Use an independent Rules Lawyer review.")
+
+        receipt = await controller.continue_objective(
+            objective.id, capability_id="strategerium", kind="review",
+            assignment="Independently assess the contract using the direct evidence package and Rules Lawyer child.",
+        )
+        await controller.wait_for_local_tasks()
+        reviewer_id = receipt["execution_id"]
+        prepared = next(event for event in self.store.list_events(reviewer_id)
+                        if event.method == "execution.assignment_prepared")
+        self.assertEqual(prepared.payload["runtime_context"]["auth_mode"], "chatgpt")
+        self.assertEqual(prepared.payload["runtime_context"]["plan_type"], "team")
+        self.assertEqual(prepared.payload["runtime_context"]["model"], "gpt-6-luna")
+        self.assertEqual(
+            prepared.payload["runtime_context"]["model_source"],
+            "app_server_config_read_effective_workspace",
+        )
+        self.assertEqual(prepared.payload["runtime_context"]["execution_workspace"], str(self.workspace))
+        package_ref = prepared.payload["review_evidence_package"]
+        package_path = Path(package_ref["path"])
+        package_bytes = package_path.read_bytes()
+        self.assertEqual(hashlib.sha256(package_bytes).hexdigest(), package_ref["sha256"])
+        package = json.loads(package_bytes)
+        self.assertEqual(package["runtime_context"]["auth_mode"], "chatgpt")
+        self.assertEqual(package["runtime_context"]["plan_type"], "team")
+        self.assertEqual(package["runtime_context"]["model"], "gpt-6-luna")
+        self.assertEqual(
+            package["runtime_context"]["model_source"],
+            "app_server_config_read_effective_workspace",
+        )
+        self.assertEqual(package["runtime_context"]["execution_workspace"], str(self.workspace))
+        self.assertEqual(package["event_count"], package["review_basis"]["evidence_event_history"]["event_count"])
+        self.assertEqual(
+            package["event_manifest_sha256"], package["review_basis"]["evidence_event_history"]["sha256"]
+        )
+        self.assertEqual(runtime.runtime_context_requests, [str(self.workspace), str(self.workspace)])
+        self.assertEqual(package["objective"]["original_request"], approved_contract)
+        self.assertIn("CONTRACT APPROVED", package["objective"]["original_request"])
+        self.assertEqual(package["review_basis_sha256"], package_ref["prepackage_basis_sha256"])
+        packaged_event = next(event_row for execution_row in package["executions"]
+                              for event_row in execution_row["events"]
+                              if event_row["event_id"] == evidence.id)
+        payload_json = packaged_event["payload_json"]
+        self.assertEqual(hashlib.sha256(payload_json.encode("utf-8")).hexdigest(),
+                         packaged_event["payload_sha256"])
+        self.assertEqual(json.loads(payload_json)["results"][0]["url"], "https://example.gov/preparedness")
+        packaged_artifact = next(row for row in package["artifacts"] if row["artifact_id"] == artifact_id)
+        artifact_bytes = base64.b64decode(packaged_artifact["content_base64"])
+        self.assertEqual(artifact_bytes, plan.read_bytes())
+        self.assertEqual(hashlib.sha256(artifact_bytes).hexdigest(), packaged_artifact["sha256"])
+        self.assertIn(package_ref["sha256"], runtime.prompts[0])
+        self.assertIn("Do not invoke Thirdus or its CLI", runtime.prompts[0])
+        self.assertNotIn("get-objective", runtime.prompts[0])
+        baseline = next(event for event in self.store.list_events(reviewer_id)
+                        if event.method == "execution.workspace_baseline")
+        self.assertFalse(any(path.startswith(".imperium-thirdus/")
+                             for path in baseline.payload["entries"]))
+        await controller.stop()
+
+    async def test_review_does_not_start_turn_if_effective_model_changes_after_package(self) -> None:
+        class ChangingConfigRuntime(GatedRuntime):
+            def __init__(self) -> None:
+                super().__init__()
+                self.config_reads = 0
+                self.turn_calls = 0
+
+            async def start(self) -> dict[str, object]:
+                return {"auth_mode": "chatgpt", "plan_type": "team"}
+
+            async def workspace_runtime_context(self, cwd: Path) -> dict[str, object]:
+                self.config_reads += 1
+                return {
+                    "model": "gpt-6-luna" if self.config_reads == 1 else "gpt-6-project-override",
+                    "model_config_cwd": str(cwd),
+                    "model_source": "app_server_config_read_effective_workspace",
+                }
+
+            async def begin_turn(self, *_args, **_kwargs) -> RuntimeTurn:
+                self.turn_calls += 1
+                raise AssertionError("model changed after package; reviewer turn must not start")
+
+        runtime = ChangingConfigRuntime()
+        capability = Capability("strategerium", "skill", "strategy")
+        controller = ThirdusController(self.store, runtime, FakeRegistry(capability), event_rules=[])
+        controller.auth = {"auth_mode": "chatgpt", "plan_type": "team"}
+        objective, source = self.store.create_objective_with_execution(
+            "Approved contract", ["Inspect the exact persisted evidence."], str(self.workspace), None,
+        )
+        self.store.set_execution_status(source.id, ExecutionStatus.COMPLETED, result="ready")
+        controller.require_review(objective.id, reason="Independent review uses a stable model binding.")
+
+        receipt = await controller.continue_objective(
+            objective.id, capability_id="strategerium", kind="review",
+            assignment="Review the exact contract and bound evidence package.",
+        )
+        await controller.wait_for_local_tasks()
+
+        reviewer = self.store.get_execution(receipt["execution_id"])
+        self.assertEqual(reviewer.status, ExecutionStatus.FAILED)
+        self.assertIn("Effective Codex runtime context changed", reviewer.error or "")
+        self.assertEqual(runtime.turn_calls, 0)
+        await controller.stop()
+
+    async def test_review_evidence_preparation_failure_is_terminal_not_queued(self) -> None:
+        from unittest.mock import patch
+
+        capability = Capability("strategerium", "skill", "strategy")
+        controller = ThirdusController(
+            self.store, GatedRuntime(), FakeRegistry(capability), event_rules=[]
+        )
+        controller.auth = {"auth_mode": "chatgpt"}
+        objective, source = self.store.create_objective_with_execution(
+            "Approved contract", ["Inspect persisted evidence."], str(self.workspace), None,
+        )
+        self.store.set_execution_status(source.id, ExecutionStatus.COMPLETED, result="ready")
+        controller.require_review(objective.id, reason="Independent acceptance review.")
+
+        with (patch.object(ThirdusController, "_REVIEW_EVIDENCE_MAX_BYTES", 16),
+              self.assertRaisesRegex(ValueError, "no-truncation evidence package limit")):
+            await controller.continue_objective(
+                objective.id, capability_id="strategerium", kind="review",
+                assignment="Review this objective directly from its evidence package.",
+            )
+
+        reviewer = self.store.list_executions(objective.id)[-1]
+        self.assertEqual(reviewer.status, ExecutionStatus.FAILED)
+        terminal = [event for event in self.store.list_events(reviewer.id)
+                    if event.method == "execution.terminal"]
+        self.assertEqual(len(terminal), 1)
+        self.assertEqual(terminal[0].payload["status"], "failed")
+        self.assertIn("no-truncation evidence package limit", terminal[0].payload["error"])
+        await controller.stop()
+
+    async def test_review_evidence_package_preflights_artifact_bytes_before_reading(self) -> None:
+        from unittest.mock import patch
+
+        capability = Capability("strategerium", "skill", "strategy")
+        controller = ThirdusController(
+            self.store, GatedRuntime(), FakeRegistry(capability), event_rules=[]
+        )
+        controller.auth = {"auth_mode": "chatgpt"}
+        objective, source = self.store.create_objective_with_execution(
+            "Approved contract", ["Inspect persisted evidence."], str(self.workspace), None,
+        )
+        self.store.set_execution_status(source.id, ExecutionStatus.COMPLETED, result="ready")
+        artifact_path = self.workspace / "large-review-artifact.bin"
+        artifact_path.write_bytes(b"x" * (16 * 1024))
+        controller.register_artifact(
+            source.id, str(artifact_path),
+            expected_sha256=hashlib.sha256(artifact_path.read_bytes()).hexdigest(),
+        )
+        controller.require_review(objective.id, reason="Independent review uses a bounded evidence package.")
+
+        with (
+            patch.object(ThirdusController, "_REVIEW_EVIDENCE_MAX_BYTES", 8192),
+            patch.object(
+                ThirdusController, "_read_stable_file",
+                side_effect=AssertionError("oversized artifact must be rejected before reading"),
+            ),
+            self.assertRaisesRegex(ValueError, "no-truncation limit"),
+        ):
+            await controller.continue_objective(
+                objective.id, capability_id="strategerium", kind="review",
+                assignment="Review from the prepared evidence package.",
+            )
+
+        reviewer = self.store.list_executions(objective.id)[-1]
+        self.assertEqual(reviewer.status, ExecutionStatus.FAILED)
+        await controller.stop()
+
+    async def test_review_artifact_history_limit_is_enforced_while_paging(self) -> None:
+        from unittest.mock import patch
+
+        capability = Capability("strategerium", "skill", "strategy")
+        controller = ThirdusController(
+            self.store, GatedRuntime(), FakeRegistry(capability), event_rules=[]
+        )
+        controller.auth = {"auth_mode": "chatgpt"}
+        objective, source = self.store.create_objective_with_execution(
+            "Approved contract", ["Inspect persisted evidence."], str(self.workspace), None,
+        )
+        self.store.set_execution_status(source.id, ExecutionStatus.COMPLETED, result="ready")
+        for index in range(12):
+            artifact_path = self.workspace / f"history-{index}.txt"
+            artifact_path.write_text(f"artifact-{index}", encoding="utf-8")
+            controller.register_artifact(
+                source.id, str(artifact_path),
+                expected_sha256=hashlib.sha256(artifact_path.read_bytes()).hexdigest(),
+            )
+        controller.require_review(objective.id, reason="Package history is bounded before hashing deliverables.")
+
+        with (
+            patch.object(ThirdusController, "_REVIEW_EVIDENCE_MAX_BYTES", 1024),
+            patch.object(
+                ThirdusController, "_hash_stable_file",
+                side_effect=AssertionError("artifact files must not be hashed after history cap failure"),
+            ),
+            self.assertRaisesRegex(ValueError, "artifact history exceeds the no-truncation"),
+        ):
+            await controller.continue_objective(
+                objective.id, capability_id="strategerium", kind="review",
+                assignment="Review from the prepared evidence package.",
+            )
+
+        reviewer = self.store.list_executions(objective.id)[-1]
+        self.assertEqual(reviewer.status, ExecutionStatus.FAILED)
+        await controller.stop()
+
+    async def test_review_package_rejects_oversized_event_before_decoding_payload(self) -> None:
+        from unittest.mock import patch
+
+        capability = Capability("strategerium", "skill", "strategy")
+        controller = ThirdusController(
+            self.store, GatedRuntime(), FakeRegistry(capability), event_rules=[]
+        )
+        controller.auth = {"auth_mode": "chatgpt"}
+        objective, source = self.store.create_objective_with_execution(
+            "Approved contract", ["Inspect persisted evidence."], str(self.workspace), None,
+        )
+        self.store.set_execution_status(source.id, ExecutionStatus.COMPLETED, result="ready")
+        large_event = self.store.append_event({
+            "execution_id": source.id, "event_key": "large-review-package-event",
+            "method": "test.large_evidence", "source": "test_fixture",
+            "payload": {"quoted": '"' * 16000},
+        })
+        controller.require_review(objective.id, reason="Evidence size is checked before payload decoding.")
+        original_event_reader = StateStore._event
+
+        def reject_large_event_decode(row):
+            if row["id"] == large_event.id:
+                raise AssertionError("oversized event payload must be rejected before decoding")
+            return original_event_reader(row)
+
+        original_connect = sqlite3.connect
+        traced_statements: list[str] = []
+
+        def traced_connect(*args, **kwargs):
+            connection = original_connect(*args, **kwargs)
+            connection.set_trace_callback(traced_statements.append)
+            return connection
+
+        with (
+            patch.object(ThirdusController, "_REVIEW_EVIDENCE_MAX_BYTES", 20_000),
+            patch("imperium_thirdus.store.sqlite3.connect", side_effect=traced_connect),
+            patch.object(StateStore, "_event", side_effect=reject_large_event_decode),
+            self.assertRaisesRegex(ValueError, "exceeds the review package event payload limit"),
+        ):
+            await controller.continue_objective(
+                objective.id, capability_id="strategerium", kind="review",
+                assignment="Review from the prepared evidence package.",
+            )
+
+        self.assertFalse(any(
+            statement.startswith("SELECT payload_json FROM events WHERE id=")
+            and statement.endswith(str(large_event.id))
+            for statement in traced_statements
+        ), "SQLite must reject oversized payloads before selecting their text into Python")
+        reviewer = self.store.list_executions(objective.id)[-1]
+        self.assertEqual(reviewer.status, ExecutionStatus.FAILED)
+        await controller.stop()
+
+    async def test_review_evidence_package_drift_is_rejected_before_and_after_acceptance(self) -> None:
+        complete_verdict = (
+            "Criterion Results:\n- AC1: PASS\n- R1: PASS\n"
+            "Intent Fidelity: PASS\nTerminal Judgment: COMPLETE"
+        )
+
+        class Runtime(GatedRuntime):
+            async def start(self) -> dict[str, object]:
+                return {"auth_mode": "chatgpt", "plan_type": "team", "model": "gpt-6-luna"}
+
+            async def begin_turn(self, thread: RuntimeThread, _prompt: str, _capability=None) -> RuntimeTurn:
+                return RuntimeTurn(thread.id, f"turn-{thread.id}", None)
+
+            async def stream(self, turn: RuntimeTurn):
+                yield {
+                    "thread_id": turn.thread_id, "turn_id": turn.turn_id, "sequence": 1,
+                    "method": "turn/completed", "source": "sdk_stream",
+                    "payload": {"turn": {"status": "completed"}},
+                }
+
+            async def inspect_thread(self, thread_id: str) -> dict[str, object]:
+                child_thread = f"rules-lawyer-{thread_id}"
+                child_turn = f"rules-turn-{thread_id}"
+                return {
+                    "thread_id": thread_id, "status": "idle",
+                    "turns": [{"id": f"turn-{thread_id}", "status": "completed"}],
+                    "thread_turns": {
+                        thread_id: [{"id": f"turn-{thread_id}", "status": "completed"}],
+                        child_thread: [{"id": child_turn, "status": "completed"}],
+                    },
+                    "events": [{
+                        "thread_id": child_thread, "turn_id": child_turn, "sequence": 0,
+                        "event_key": f"recovery:{child_thread}:{child_turn}:final",
+                        "method": "appServer/recoveredItem", "source": "app_server_recovery",
+                        "payload": {"turn_status": "completed", "item": {
+                            "id": "rules-final", "type": "agentMessage", "text": complete_verdict,
+                        }},
+                    }],
+                    "coverage": {
+                        "turn_history": "complete", "child_thread_enumeration": "complete",
+                        "recovered_threads": [thread_id, child_thread], "warnings": [],
+                    },
+                }
+
+        runtime = Runtime()
+        capability = Capability("strategerium", "skill", "strategy")
+        controller = ThirdusController(self.store, runtime, FakeRegistry(capability), event_rules=[])
+        controller.auth = {"auth_mode": "chatgpt", "plan_type": "team", "model": "gpt-6-luna"}
+        objective, source = self.store.create_objective_with_execution(
+            "Approved contract\nAcceptance criteria:\n- AC1: inspect the current plan.",
+            ["R1: independent review must verify the plan."], str(self.workspace), None,
+        )
+        self.store.set_execution_status(source.id, ExecutionStatus.COMPLETED, result="READY FOR REVIEW")
+        plan = self.workspace / "plan.md"
+        plan.write_text("Current verified plan.", encoding="utf-8")
+        controller.register_artifact(
+            source.id, str(plan), expected_sha256=hashlib.sha256(plan.read_bytes()).hexdigest()
+        )
+        controller.require_review(objective.id, reason="Approved contract requires independent review.")
+        review = await controller.continue_objective(
+            objective.id, capability_id="strategerium", kind="review",
+            assignment="Inspect the exact package and independently review the current plan.",
+        )
+        await controller.wait_for_local_tasks()
+        reviewer = self.store.get_execution(review["execution_id"])
+        assignment_event = next(event for event in self.store.list_events(reviewer.id)
+                                if event.method == "execution.assignment_prepared")
+        package_ref = assignment_event.payload["review_evidence_package"]
+        package_path = Path(package_ref["path"])
+        original_package = package_path.read_bytes()
+        package_path.write_bytes(b"tampered review evidence")
+        with self.assertRaisesRegex(ValueError, "(?i)review evidence package.*SHA-256"):
+            await controller.record_review(
+                objective.id, reviewer.id,
+                reviewer_thread_id=f"rules-lawyer-{reviewer.thread_id}",
+                outcome="accepted", rationale="The independent child returned COMPLETE.",
+            )
+        self.assertEqual(self.store.get_objective(objective.id).acceptance_status, "pending_review")
+
+        package_path.write_bytes(original_package)
+        recorded = await controller.record_review(
+            objective.id, reviewer.id,
+            reviewer_thread_id=f"rules-lawyer-{reviewer.thread_id}",
+            outcome="accepted", rationale="The independent child returned COMPLETE against the verified package.",
+        )
+        self.assertEqual(recorded["acceptance_status"], "accepted")
+        package_path.write_bytes(b"tampered after acceptance")
+        stale = await controller.get_objective(objective.id)
+        self.assertEqual(stale["acceptance_status"], "pending_review")
+        invalidation = next(event for event in self.store.list_events(reviewer.id)
+                            if event.method == "objective.acceptance_invalidated")
+        self.assertIn("review evidence package", invalidation.payload["reason"].lower())
+        package_path.write_bytes(original_package)
+        await controller.stop()
+
     async def test_review_acceptance_is_append_only_and_followup_invalidates_it(self) -> None:
         class Runtime(GatedRuntime):
             def __init__(self) -> None:
@@ -3186,6 +3847,17 @@ class FunctionalRecoveryTests(unittest.IsolatedAsyncioTestCase):
         result = ThirdusController._validate_review_verdict(objective, blocked, "blocked")
         self.assertEqual(result["criteria"], {"R1": "NOT PROVEN"})
 
+        markdown_emphasis = (
+            "Criterion Results:\n- **R1:** NOT PROVEN\n"
+            "**Intent Fidelity:** PASS\n**Terminal Judgment:** REPAIR REQUIRED"
+        )
+        emphasized_result = ThirdusController._validate_review_verdict(
+            objective, markdown_emphasis, "changes_requested"
+        )
+        self.assertEqual(emphasized_result["criteria"], {"R1": "NOT PROVEN"})
+        self.assertEqual(emphasized_result["intent_fidelity"], "PASS")
+        self.assertEqual(emphasized_result["terminal_judgment"], "REPAIR REQUIRED")
+
     async def test_workspace_baseline_is_not_reset_when_reconciled_again(self) -> None:
         objective, execution = self.store.create_objective_with_execution(
             "request", [], str(self.workspace), None
@@ -3441,6 +4113,7 @@ class FunctionalRecoveryTests(unittest.IsolatedAsyncioTestCase):
             event_rules=[],
         )
         review_snapshot = controller._review_objective_snapshot(objective, [reviewed_execution])
+        package_ref = _add_store_test_review_package(self.store, objective, reviewer, review_snapshot)
         old_state = _execution_review_snapshot([
             self.store.get_execution(first.id), self.store.get_execution(reviewer.id)
         ])
@@ -3451,12 +4124,14 @@ class FunctionalRecoveryTests(unittest.IsolatedAsyncioTestCase):
             "method": "execution.assignment_prepared",
             "source": "test_fixture",
             "payload": {"followup_kind": "review", "capability_id": "strategerium",
+                        "review_evidence_package": package_ref,
                         "review_snapshot_sha256": review_snapshot_sha256,
                         "review_snapshot": review_snapshot},
         })
         review_payload = {
             "contract_sha256": contract_hash,
             "review_snapshot_sha256": review_snapshot_sha256,
+            "review_evidence_package": package_ref,
             "rationale": "old",
         }
         followup = self.store.create_followup_execution(
