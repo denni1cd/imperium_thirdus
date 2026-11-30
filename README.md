@@ -24,9 +24,9 @@ Copy-Item .\skills\imperium-thirdus\SKILL.md (Join-Path $skillDirectory 'SKILL.m
 
 ChatGPT workspace-managed skill distribution is separate from local filesystem installation. Use the ChatGPT Skills interface if the skill must be uploaded or shared through a workspace. Local installation does not grant workspace access or sharing. See [Build skills](https://learn.chatgpt.com/docs/build-skills) and [Skill controls](https://learn.chatgpt.com/docs/enterprise/skills).
 
-## Capability boundaries observed during authoring
+## Capability discovery
 
-The local filesystem exposes Strategerium, Engineerium, and Inquisition skill instructions. Necroneerium's discovered skill description is strictly on-demand; its full local backup is retained outside this repository. Factorium's skill instructions were not found in the local skill directory. Thirdus uses a capability only when Work actually exposes it and its invocation conditions are met; it does not invent the missing methodologies. The current Strategerium skill also requires an independent contract review and the Emperor's explicit approval before execution.
+Strategerium and Necroneerium accept direct Emperor invocation or explicit invocation by commissioned Thirdus; Necroneerium remains non-implicit, and Strategerium keeps its reviewed-contract and explicit Emperor-approval gate. Inquisition retains its review and reform safeguards; its installed version defines valid assignment and handoff conditions. Engineerium has no Thirdus dependency. Factorium publishes specialized skills by name, including Art Factory, Dialogue Factory, and Dialogue Investigator, rather than one umbrella skill. Thirdus uses only capabilities exposed in the current Work session and follows each skill's own invocation conditions and methodology.
 
 ## History
 
